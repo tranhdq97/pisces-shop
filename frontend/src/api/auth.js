@@ -24,6 +24,9 @@ export const updateUserRole = (id, role) => client.patch(`/auth/users/${id}/role
 
 export const setUserActive = (id, is_active) => client.patch(`/auth/users/${id}/active`, { is_active }).then((r) => r.data)
 
+export const setUserPriceTier = (id, price_tier) =>
+  client.patch(`/auth/users/${id}/price-tier`, { price_tier }).then((r) => r.data)
+
 export const generateResetToken = (userId) =>
   client.post(`/auth/users/${userId}/reset-token`).then((r) => r.data)
 

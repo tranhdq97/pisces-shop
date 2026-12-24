@@ -1,7 +1,11 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, model_validator
+
+from typing import Self
+
+from app.core.enums import PriceTier, UserRole
 
 
 class UserCreate(BaseModel):
@@ -18,10 +22,22 @@ class UserRead(BaseModel):
     role: str
     is_active: bool
     is_approved: bool
+    price_tier: PriceTier = PriceTier.RETAIL
+    # True when the user may choose wholesale at order time (wholesale tier or superadmin).
+    can_sell_wholesale: bool = False
     permissions: list[str] = []
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+    @model_validator(mode="after")
+    def _derive_sell_wholesale(self) -> Self:
+        object.__setattr__(
+            self,
+            "can_sell_wholesale",
+            self.price_tier == PriceTier.WHOLESALE or self.role == UserRole.SUPERADMIN,
+        )
+        return self
 
 
 class RegistrationRead(BaseModel):
@@ -47,6 +63,10 @@ class UserRoleUpdate(BaseModel):
 
 class UserActiveUpdate(BaseModel):
     is_active: bool
+
+
+class UserPriceTierUpdate(BaseModel):
+    price_tier: PriceTier
 
 
 class ResetTokenRead(BaseModel):

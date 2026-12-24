@@ -61,11 +61,17 @@ async def create_order(
     payload: OrderCreate,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    _=Depends(require_approved_user),
+    current_user=Depends(require_approved_user),
 ) -> OrderRead:
+    if payload.payment_method is not None:
+        from app.modules.rbac.service import RBACService  # noqa: PLC0415
+
+        user_perms = await RBACService(db).get_role_permissions(current_user.role)
+        if Permission.TABLES_PAY not in user_perms:
+            raise AppException(403, "Insufficient permissions.", "insufficient_permissions")
     service = OrderService(db)
     loc = preferred_locale_from_accept_language(request.headers.get("accept-language"))
-    order = await service.create_order(payload, locale=loc)
+    order = await service.create_order(payload, locale=loc, seller=current_user)
     return OrderRead.model_validate(order)
 
 
@@ -202,11 +208,11 @@ async def update_order_discount(
     order_id: uuid.UUID,
     payload: OrderUpdateDiscount,
     db: AsyncSession = Depends(get_db),
-    _=Depends(require_approved_user),
+    current_user=Depends(require_approved_user),
 ) -> OrderRead:
     """Set or clear order-level discount (percent of subtotal or fixed amount, capped at subtotal)."""
     service = OrderService(db)
-    order = await service.update_discount(order_id, payload)
+    order = await service.update_discount(order_id, payload, actor=current_user)
     return OrderRead.model_validate(order)
 
 
@@ -220,12 +226,12 @@ async def update_order_items(
     payload: OrderUpdateItems,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    _=Depends(require_approved_user),
+    current_user=Depends(require_approved_user),
 ) -> OrderRead:
-    """Replace all items on a pending or in-progress order. Prices are re-locked from the menu."""
+    """Edit an order: replace items (pending/in-progress only; prices re-locked) and/or the note."""
     service = OrderService(db)
     loc = preferred_locale_from_accept_language(request.headers.get("accept-language"))
-    order = await service.update_items(order_id, payload, locale=loc)
+    order = await service.update_items(order_id, payload, locale=loc, seller=current_user)
     return OrderRead.model_validate(order)
 
 

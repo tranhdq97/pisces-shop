@@ -9,6 +9,10 @@ class TopItem(BaseModel):
     name: str
     total_qty: int
     total_revenue: Decimal
+    # Sum of unit_cost × qty locked on order lines; None when no sold line has a cost.
+    total_cost: Decimal | None = None
+    # False when some sold lines had no unit_cost (older orders / item without recipe prices).
+    cost_complete: bool = True
 
 
 class TopItemsByCategory(BaseModel):

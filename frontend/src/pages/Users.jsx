@@ -6,11 +6,11 @@ import Table from '../components/Table'
 import Button from '../components/Button'
 import Badge from '../components/Badge'
 import Spinner from '../components/Spinner'
-import { getPendingUsers, approveUser, rejectUser, getAllUsers, updateUserRole, generateResetToken, setUserActive } from '../api/auth'
+import { getPendingUsers, approveUser, rejectUser, getAllUsers, updateUserRole, generateResetToken, setUserActive, setUserPriceTier } from '../api/auth'
 import { useT } from '../i18n'
 import { useAuth } from '../hooks/useAuth'
+import { getAssignableRoles } from '../api/roles'
 
-const ROLES = ['admin', 'manager', 'waiter', 'kitchen']
 const capitalize = (s) => s.charAt(0).toUpperCase() + s.slice(1)
 
 export default function Users() {
@@ -24,13 +24,22 @@ export default function Users() {
   const [newRole, setNewRole] = useState('')
   const [resetTokenModal, setResetTokenModal] = useState(null)
   const [tokenCopied, setTokenCopied] = useState(false)
+  const [tierFilter, setTierFilter] = useState('all') // 'all' | 'retail' | 'wholesale'
+  const [tierFlash, setTierFlash] = useState(null) // { ok, text }
 
   const canChangeRole = user?.role === 'superadmin'
+  const canSetPriceTier = user?.role === 'superadmin'
 
   const { data: allUsers = [], isLoading: allLoading } = useQuery({
     queryKey: ['all-users'],
     queryFn: getAllUsers,
     enabled: tab === 'staff',
+  })
+
+  const { data: roleOptions = [] } = useQuery({
+    queryKey: ['assignable-roles'],
+    queryFn: getAssignableRoles,
+    enabled: canChangeRole,
   })
 
   const { data: pending = [], isLoading: pendingLoading, isSuccess: pendingLoaded } = useQuery({
@@ -78,6 +87,37 @@ export default function Users() {
     },
   })
 
+  const priceTierMutation = useMutation({
+    mutationFn: ({ id, price_tier }) => setUserPriceTier(id, price_tier),
+    onMutate: async ({ id, price_tier }) => {
+      await qc.cancelQueries({ queryKey: ['all-users'] })
+      const prev = qc.getQueryData(['all-users'])
+      qc.setQueryData(['all-users'], (rows = []) =>
+        rows.map((u) => (u.id === id ? { ...u, price_tier } : u)))
+      return { prev }
+    },
+    onError: (_e, _vars, ctx) => {
+      if (ctx?.prev) qc.setQueryData(['all-users'], ctx.prev)
+      setTierFlash({ ok: false, text: t('users.price_tier_err') })
+    },
+    onSuccess: (updated) => {
+      setTierFlash({
+        ok: true,
+        text: t('users.price_tier_saved', {
+          name: updated.full_name,
+          tier: t(`users.price_tier_${updated.price_tier}`),
+        }),
+      })
+    },
+    onSettled: () => qc.invalidateQueries({ queryKey: ['all-users'] }),
+  })
+
+  useEffect(() => {
+    if (!tierFlash) return undefined
+    const id = window.setTimeout(() => setTierFlash(null), 3000)
+    return () => window.clearTimeout(id)
+  }, [tierFlash])
+
   const resetTokenMutation = useMutation({
     mutationFn: (userId) => generateResetToken(userId),
     onSuccess: (data, userId) => {
@@ -119,6 +159,57 @@ export default function Users() {
           )}
         </div>
       ),
+    },
+    {
+      key: 'price_tier',
+      label: t('users.col_price_tier'),
+      render: (r) => {
+        const tier = r.price_tier ?? 'retail'
+        if (r.role === 'superadmin') {
+          return (
+            <span className="inline-flex flex-wrap gap-1">
+              <Badge color="gray">{t('users.price_tier_retail')}</Badge>
+              <Badge color="purple">{t('users.price_tier_wholesale')}</Badge>
+            </span>
+          )
+        }
+        if (!canSetPriceTier) {
+          return (
+            <Badge color={tier === 'wholesale' ? 'purple' : 'gray'}>
+              {t(`users.price_tier_${tier}`)}
+            </Badge>
+          )
+        }
+        const pending = priceTierMutation.isPending && priceTierMutation.variables?.id === r.id
+        return (
+          <div
+            role="radiogroup"
+            aria-label={t('users.col_price_tier')}
+            className={`inline-flex rounded-lg border border-border p-0.5 bg-white ${pending ? 'opacity-60' : ''}`}
+          >
+            {['retail', 'wholesale'].map((opt) => {
+              const active = tier === opt
+              return (
+                <button
+                  key={opt}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  disabled={pending || active}
+                  onClick={() => priceTierMutation.mutate({ id: r.id, price_tier: opt })}
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+                    active
+                      ? opt === 'wholesale' ? 'bg-purple-600 text-white' : 'bg-slate-700 text-white'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  {t(`users.price_tier_${opt}`)}
+                </button>
+              )
+            })}
+          </div>
+        )
+      },
     },
     {
       key: 'is_active',
@@ -199,6 +290,9 @@ export default function Users() {
   ]
 
   const isLoading = tab === 'staff' ? allLoading : pendingLoading
+  const visibleUsers = tierFilter === 'all'
+    ? allUsers
+    : allUsers.filter((u) => (u.price_tier ?? 'retail') === tierFilter)
 
   return (
     <Layout title={t('nav.users')}>
@@ -229,8 +323,27 @@ export default function Users() {
         <Spinner />
       ) : tab === 'staff' ? (
         <div className="space-y-3">
-          <p className="text-sm text-muted">{t('users.staff_count', { n: allUsers.length })}</p>
-          <Table columns={staffColumns} rows={allUsers} emptyText={t('users.no_pending')} />
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-sm text-muted">{t('users.staff_count', { n: visibleUsers.length })}</p>
+            <div className="flex items-center gap-2">
+              {tierFlash && (
+                <span className={`text-xs font-medium ${tierFlash.ok ? 'text-emerald-600' : 'text-red-600'}`}>
+                  {tierFlash.text}
+                </span>
+              )}
+              <select
+                value={tierFilter}
+                onChange={(e) => setTierFilter(e.target.value)}
+                aria-label={t('users.col_price_tier')}
+                className="h-9 rounded-lg border border-border px-3 text-sm outline-none focus:border-brand-500"
+              >
+                <option value="all">{t('users.price_tier_filter_all')}</option>
+                <option value="retail">{t('users.price_tier_retail')}</option>
+                <option value="wholesale">{t('users.price_tier_wholesale')}</option>
+              </select>
+            </div>
+          </div>
+          <Table columns={staffColumns} rows={visibleUsers} emptyText={t('users.no_pending')} />
         </div>
       ) : (
         <div className="space-y-3">
@@ -284,7 +397,7 @@ export default function Users() {
               value={newRole}
               onChange={(e) => setNewRole(e.target.value)}
             >
-              {ROLES.map((r) => (
+              {roleOptions.map((r) => (
                 <option key={r} value={r}>{capitalize(r)}</option>
               ))}
             </select>

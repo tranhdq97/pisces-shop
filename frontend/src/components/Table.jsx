@@ -1,8 +1,9 @@
 // Responsive table that scrolls horizontally on small screens.
 // Usage:
 // <Table columns={[{ key: 'name', label: 'Name' }, ...]} rows={items} />
+// Optional `footer`: { [columnKey]: node } rendered as a bold totals row.
 
-export default function Table({ columns, rows, emptyText = 'No data' }) {
+export default function Table({ columns, rows, emptyText = 'No data', footer }) {
   return (
     <div className="overflow-x-auto rounded-xl border border-border bg-card">
       <table className="w-full text-sm">
@@ -37,6 +38,17 @@ export default function Table({ columns, rows, emptyText = 'No data' }) {
             ))
           )}
         </tbody>
+        {footer && rows.length > 0 && (
+          <tfoot>
+            <tr className="border-t-2 border-border bg-slate-50">
+              {columns.map((col) => (
+                <td key={col.key} className="whitespace-nowrap px-4 py-3 font-semibold text-slate-800">
+                  {footer[col.key] ?? ''}
+                </td>
+              ))}
+            </tr>
+          </tfoot>
+        )}
       </table>
     </div>
   )

@@ -9,6 +9,7 @@ from app.core.exceptions import AppException
 from app.core.security import create_access_token, hash_password, verify_password
 from app.modules.auth.models import User
 from app.modules.auth.schemas import Token, UserCreate
+from app.modules.rbac.service import RBACService
 
 
 class AuthService:
@@ -21,6 +22,7 @@ class AuthService:
         )
         if existing.scalar_one_or_none() is not None:
             raise AppException(status_code=409, detail="Email is already registered.", code="email_taken")
+        await RBACService(self._db).ensure_assignable_role(payload.role)
 
         user = User(
             email=payload.email,
@@ -101,7 +103,18 @@ class AuthService:
             raise AppException(status_code=409, detail="Cannot change a superadmin's role.", code="cannot_change_superadmin")
         if new_role == "superadmin":
             raise AppException(status_code=409, detail="Cannot assign the superadmin role.", code="cannot_assign_superadmin")
+        await RBACService(self._db).ensure_assignable_role(new_role)
         user.role = new_role
+        await self._db.flush()
+        await self._db.refresh(user)
+        return user
+
+    async def set_price_tier(self, user_id: uuid.UUID, price_tier: str) -> User:
+        result = await self._db.execute(select(User).where(User.id == user_id))
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise AppException(status_code=404, detail="User not found.", code="user_not_found")
+        user.price_tier = price_tier
         await self._db.flush()
         await self._db.refresh(user)
         return user

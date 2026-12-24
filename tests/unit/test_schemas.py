@@ -38,9 +38,11 @@ def test_user_create_full_name_too_short():
         UserCreate(email="a@b.com", full_name="X", password="password1")
 
 
-def test_user_create_invalid_role():
-    with pytest.raises(ValidationError):
-        UserCreate(email="a@b.com", full_name="John Doe", password="password1", role="god")
+def test_user_create_role_is_free_text():
+    # Roles are rows in the DB (custom roles allowed); existence is checked by
+    # AuthService.register — see tests/api/test_assignable_roles.py.
+    u = UserCreate(email="a@b.com", full_name="John Doe", password="password1", role="cashier")
+    assert u.role == "cashier"
 
 
 # ---------------------------------------------------------------------------

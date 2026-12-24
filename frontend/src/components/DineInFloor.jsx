@@ -146,7 +146,7 @@ export default function DineInFloor({ t, tableFilterId = '', onCreateOrder, onEd
     refetchInterval: 15_000,
   })
   const shiftOpen = !!openShift
-  const canAcceptPayment = shiftOpen
+  const canAcceptPayment = canPay && shiftOpen
 
   const setField = (k) => (e) =>
     setForm((f) => ({ ...f, [k]: e.target.type === 'checkbox' ? e.target.checked : e.target.value }))
@@ -363,7 +363,9 @@ export default function DineInFloor({ t, tableFilterId = '', onCreateOrder, onEd
                   {t('orders.table_orders_count', { n: tableOrders.length })}
                 </p>
                 {tableOrders.map((order, idx) => {
-                  const canEditItems = canCreateOrder && (order.status === 'pending' || order.status === 'in_progress')
+                  const canEditOrder = canCreateOrder
+                    && order.status !== 'cancelled'
+                    && (order.status !== 'completed' || user?.role === 'superadmin')
                   return (
                     <div key={order.id} className="rounded-lg border border-border overflow-hidden">
                       <div className="bg-slate-50 px-3 py-1.5 text-xs text-muted font-medium flex flex-wrap justify-between items-center gap-2">
@@ -372,7 +374,12 @@ export default function DineInFloor({ t, tableFilterId = '', onCreateOrder, onEd
                           {' · '}
                           {new Date(order.created_at).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}
                         </span>
-                        <Badge variant="status" value={order.status} />
+                        <span className="flex items-center gap-1">
+                          {order.details.some((d) => d.price_tier === 'wholesale') && (
+                            <Badge color="purple">{t('users.price_tier_wholesale')}</Badge>
+                          )}
+                          <Badge variant="status" value={order.status} />
+                        </span>
                       </div>
                       <table className="w-full text-sm">
                         <tbody>
@@ -392,13 +399,13 @@ export default function DineInFloor({ t, tableFilterId = '', onCreateOrder, onEd
                       )}
                       <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 border-t border-border">
                         <span className="text-sm font-semibold">{currency(order.total)}</span>
-                        {canEditItems && (
+                        {canEditOrder && (
                           <Button
                             size="sm"
                             variant="secondary"
                             onClick={() => onEditOrder?.(order)}
                           >
-                            <Pencil size={13} /> {t('orders.edit_items')}
+                            <Pencil size={13} /> {t('orders.edit_order')}
                           </Button>
                         )}
                       </div>

@@ -1,13 +1,13 @@
 import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
+import { getAssignableRoles } from '../api/roles'
 import AppLogo from '../components/AppLogo'
 import { useT } from '../i18n'
 import Input from '../components/Input'
 import Button from '../components/Button'
 import client from '../api/client'
 import { apiErr } from '../api/apiErr'
-
-const REGISTER_ROLES = ['admin', 'manager', 'waiter', 'kitchen']
 
 const capitalize = (s) => s.charAt(0).toUpperCase() + s.slice(1)
 
@@ -21,6 +21,12 @@ export default function Register() {
   const [error, setError] = useState('')
   const [success, setSuccess] = useState(false)
   const [loading, setLoading] = useState(false)
+  const { data: roles = [] } = useQuery({
+    queryKey: ['assignable-roles'],
+    queryFn: getAssignableRoles,
+  })
+  // Default stays "waiter" when it exists; otherwise fall back to the first available role.
+  const selectedRole = roles.length === 0 || roles.includes(form.role) ? form.role : roles[0]
 
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }))
 
@@ -37,7 +43,7 @@ export default function Register() {
         full_name: form.full_name,
         email: form.email,
         password: form.password,
-        role: form.role,
+        role: selectedRole,
       })
       setSuccess(true)
     } catch (err) {
@@ -90,11 +96,11 @@ export default function Register() {
               <div className="flex flex-col gap-1">
                 <label className="text-sm font-medium text-slate-700">{t('common.role')}</label>
                 <select
-                  value={form.role}
+                  value={selectedRole}
                   onChange={set('role')}
                   className="h-11 rounded-lg border border-border px-3 text-sm outline-none focus:border-brand-500 bg-white"
                 >
-                  {REGISTER_ROLES.map((r) => (
+                  {roles.map((r) => (
                     <option key={r} value={r}>{capitalize(r)}</option>
                   ))}
                 </select>

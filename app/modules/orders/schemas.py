@@ -6,6 +6,7 @@ from typing import Self
 
 from pydantic import BaseModel, Field, model_validator
 
+from app.core.enums import PriceTier
 from app.modules.cashier.models import PaymentMethod
 from app.modules.orders.models import OrderFlow, OrderStatus
 from app.modules.orders.totals import order_discount_amount, order_subtotal_from_details
@@ -47,6 +48,9 @@ class OrderItemReadSchema(BaseModel):
     prep_complexity: str | None = None
     prep_minutes: int | None = None
     ingredient_adjustments: list[OrderIngredientAdjustmentRead] | None = None
+    # Lines saved before these fields existed are retail with unknown cost.
+    price_tier: PriceTier = PriceTier.RETAIL
+    unit_cost: Decimal | None = None
 
     model_config = {"from_attributes": True}
 
@@ -64,6 +68,8 @@ class OrderCreate(BaseModel):
     # Optional: when set on takeaway create, records payment and completes immediately.
     payment_method: PaymentMethod | None = None
     cash_amount: Decimal | None = Field(default=None, ge=0)
+    # Omit to use the seller's own tier; wholesale requires a wholesale-enabled seller.
+    price_tier: PriceTier | None = None
 
     @model_validator(mode="after")
     def discount_type_value_pair(self) -> Self:
@@ -106,7 +112,20 @@ class OrderUpdateStatus(BaseModel):
 
 
 class OrderUpdateItems(BaseModel):
-    details: list[OrderItemSchema] = Field(..., min_length=1)
+    """Edit an order. `details` only on pending/in-progress orders; `note` on any non-cancelled order.
+
+    Omit a field to leave it unchanged; send `note: null` (or "") to clear the note.
+    """
+    details: list[OrderItemSchema] | None = Field(default=None, min_length=1)
+    note: str | None = Field(default=None, max_length=500)
+    # Applies only when `details` is sent; resolved against the editing user like on create.
+    price_tier: PriceTier | None = None
+
+    @model_validator(mode="after")
+    def something_to_update(self) -> Self:
+        if self.details is None and "note" not in self.model_fields_set:
+            raise ValueError("Provide details and/or note.")
+        return self
 
 
 class OrderServeItem(BaseModel):

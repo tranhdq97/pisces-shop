@@ -7,3 +7,8 @@ class UserRole(StrEnum):
     MANAGER = "manager"
     WAITER = "waiter"
     KITCHEN = "kitchen"
+
+
+class PriceTier(StrEnum):
+    RETAIL = "retail"
+    WHOLESALE = "wholesale"

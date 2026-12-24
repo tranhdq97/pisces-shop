@@ -22,6 +22,57 @@ from app.modules.recipes.schemas import (
 )
 
 
+async def recipe_unit_costs(
+    db: AsyncSession, menu_item_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, float | None]:
+    """Per-portion recipe cost for many menu items, same rules as `get_recipe_cost`.
+
+    None when the item has no recipe or any costed ingredient lacks an intake price.
+    """
+    ids = list(dict.fromkeys(menu_item_ids))
+    if not ids:
+        return {}
+    rows = (
+        await db.execute(select(RecipeItem).where(RecipeItem.menu_item_id.in_(ids)))
+    ).scalars().all()
+
+    stock_ids = {r.stock_item_id for r in rows}
+    last_price: dict[uuid.UUID, float] = {}
+    if stock_ids:
+        price_rows = await db.execute(
+            select(StockEntry.stock_item_id, StockEntry.unit_price)
+            .where(
+                StockEntry.stock_item_id.in_(stock_ids),
+                StockEntry.unit_price.is_not(None),
+                StockEntry.quantity > 0,
+            )
+            .distinct(StockEntry.stock_item_id)
+            .order_by(StockEntry.stock_item_id, StockEntry.created_at.desc())
+        )
+        last_price = {sid: float(price) for sid, price in price_rows}
+
+    by_item: dict[uuid.UUID, list[RecipeItem]] = defaultdict(list)
+    for r in rows:
+        by_item[r.menu_item_id].append(r)
+
+    out: dict[uuid.UUID, float | None] = {}
+    for item_id in ids:
+        lines = by_item.get(item_id, [])
+        basis = [r for r in lines if r.substitute_group is None]
+        groups: dict[int, list[RecipeItem]] = defaultdict(list)
+        for r in lines:
+            if r.substitute_group is not None:
+                groups[r.substitute_group].append(r)
+        basis += [min(opts, key=lambda x: x.priority) for opts in groups.values()]
+        if not basis or any(r.stock_item_id not in last_price for r in basis):
+            out[item_id] = None
+            continue
+        out[item_id] = round(
+            sum(round(last_price[r.stock_item_id] * float(r.quantity), 4) for r in basis), 2
+        )
+    return out
+
+
 def _to_read(r: RecipeItem) -> RecipeItemRead:
     return RecipeItemRead(
         id=r.id,

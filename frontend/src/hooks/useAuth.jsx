@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useEffect } from 'react'
+import { createContext, useCallback, useContext, useState, useEffect } from 'react'
 import { getMe, login as apiLogin } from '../api/auth'
 import { clearToken, getToken, setToken } from '../api/authToken'
 import { SESSION_EXPIRED_EVENT } from '../api/client'
@@ -45,8 +45,14 @@ export function AuthProvider({ children }) {
     setUser(null)
   }
 
+  /** Re-read /auth/me so superadmin changes (e.g. price tier) apply without re-login. */
+  const refreshUser = useCallback(() => {
+    if (!getToken()) return Promise.resolve(null)
+    return getMe().then((me) => { setUser(me); return me }).catch(() => null)
+  }, [])
+
   return (
-    <AuthContext.Provider value={{ user, loading, login, logout }}>
+    <AuthContext.Provider value={{ user, loading, login, logout, refreshUser }}>
       {children}
     </AuthContext.Provider>
   )

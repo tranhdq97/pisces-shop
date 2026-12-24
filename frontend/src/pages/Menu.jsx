@@ -1,24 +1,103 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Plus, Pencil, ToggleLeft, ToggleRight, Trash2 } from 'lucide-react'
+import { Plus, Pencil, ToggleLeft, ToggleRight, Trash2, ImagePlus, X } from 'lucide-react'
 import Layout from '../components/Layout'
 import Modal from '../components/Modal'
 import Button from '../components/Button'
 import Input from '../components/Input'
 import MoneyInput from '../components/MoneyInput'
 import Spinner from '../components/Spinner'
+import ItemThumb from '../components/ItemThumb'
 import {
   getCategories, getItems,
   createCategory, updateCategory, deleteCategory,
   createItem, updateItem, deleteItem,
-  setAvailability,
+  setAvailability, uploadItemImage, deleteItemImage,
 } from '../api/menu'
 import { useT } from '../i18n'
 import { useAuth } from '../hooks/useAuth'
 import { apiErr } from '../api/apiErr'
+import { makeThumbnail } from '../utils/imageThumb'
+
+function toItemPayload(data) {
+  return {
+    ...data,
+    price: String(Number(data.price)),
+    wholesale_price: data.wholesale_price === '' || data.wholesale_price == null
+      ? null
+      : String(Number(data.wholesale_price)),
+  }
+}
+
+async function applyImageChange(itemId, image) {
+  if (image?.blob) await uploadItemImage(itemId, image.blob)
+  else if (image?.remove) await deleteItemImage(itemId)
+}
 
 const currency = (n) =>
   Number(n).toLocaleString('vi-VN', { style: 'currency', currency: 'VND' })
+
+// ── Thumbnail picker: resizes in the browser, parent uploads after save ───────
+function ImagePicker({ currentUrl, value, onChange }) {
+  const { t } = useT()
+  const inputRef = useRef(null)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const [preview, setPreview] = useState(null)
+
+  useEffect(() => {
+    if (!value?.blob) { setPreview(null); return undefined }
+    const url = URL.createObjectURL(value.blob)
+    setPreview(url)
+    return () => URL.revokeObjectURL(url)
+  }, [value?.blob])
+
+  const shown = value?.remove ? null : (preview ?? currentUrl)
+
+  const pick = async (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    setErr('')
+    setBusy(true)
+    try {
+      const blob = await makeThumbnail(file)
+      onChange({ blob })
+    } catch {
+      setErr(t('menu.image_err'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-1">
+      <span className="text-sm font-medium text-slate-700">{t('menu.image_opt')}</span>
+      <div className="flex items-center gap-3">
+        <ItemThumb src={shown} size={64} />
+        <div className="flex flex-col gap-1">
+          <div className="flex gap-2">
+            <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={() => inputRef.current?.click()}>
+              <ImagePlus size={14} /> {busy ? t('menu.image_processing') : t('menu.image_pick')}
+            </Button>
+            {shown && (
+              <Button type="button" size="sm" variant="ghost" onClick={() => onChange({ remove: true })}>
+                <X size={14} /> {t('menu.image_remove')}
+              </Button>
+            )}
+          </div>
+          {value?.blob && (
+            <span className="text-xs text-muted">
+              {t('menu.image_size', { kb: (value.blob.size / 1024).toFixed(1) })}
+            </span>
+          )}
+          {err && <span className="text-xs text-red-500">{err}</span>}
+        </div>
+      </div>
+      <input ref={inputRef} type="file" accept="image/*" className="hidden" onChange={pick} />
+    </div>
+  )
+}
 
 // ── Item form used for both create and edit ───────────────────────────────────
 function ItemForm({ categories, initial = {}, onSubmit, loading }) {
@@ -27,19 +106,28 @@ function ItemForm({ categories, initial = {}, onSubmit, loading }) {
     name: initial.name ?? '',
     description: initial.description ?? '',
     price: initial.price != null && initial.price !== '' ? Number(initial.price) : '',
+    wholesale_price: initial.wholesale_price != null ? Number(initial.wholesale_price) : '',
     category_id: initial.category_id ?? (categories[0]?.id ?? ''),
     is_available: initial.is_available ?? true,
   })
+  const [image, setImage] = useState(null) // { blob } | { remove: true } | null
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }))
 
   return (
     <form
-      onSubmit={(e) => { e.preventDefault(); onSubmit(form) }}
+      onSubmit={(e) => { e.preventDefault(); onSubmit(form, image) }}
       className="space-y-4"
     >
+      <ImagePicker currentUrl={initial.image_url} value={image} onChange={setImage} />
       <Input label={t('common.name')} value={form.name} onChange={set('name')} required />
       <Input label={t('common.desc_opt')} value={form.description} onChange={set('description')} />
       <MoneyInput label={t('menu.price')} value={form.price} onValueChange={(n) => setForm((f) => ({ ...f, price: n }))} required />
+      <MoneyInput
+        label={t('menu.wholesale_price_opt')}
+        value={form.wholesale_price}
+        onValueChange={(n) => setForm((f) => ({ ...f, wholesale_price: n }))}
+        placeholder={t('menu.wholesale_price_ph')}
+      />
       <div className="flex flex-col gap-1">
         <label className="text-sm font-medium text-slate-700">{t('common.category')}</label>
         <select
@@ -128,15 +216,21 @@ export default function Menu() {
 
   // ── Item mutations ───────────────────────────────────────────────────────────
   const createItemMutation = useMutation({
-    mutationFn: (data) => createItem({ ...data, price: String(Number(data.price)) }),
+    mutationFn: async ({ data, image }) => {
+      const created = await createItem(toItemPayload(data))
+      await applyImageChange(created.id, image)
+    },
     onSuccess: () => { qc.invalidateQueries({ queryKey: ['items'] }); setAddItemOpen(false) },
-    onError: (e) => setMutErr(apiErr(e, t)),
+    onError: (e) => { qc.invalidateQueries({ queryKey: ['items'] }); setMutErr(apiErr(e, t)) },
   })
 
   const updateItemMutation = useMutation({
-    mutationFn: ({ id, data }) => updateItem(id, { ...data, price: String(Number(data.price)) }),
+    mutationFn: async ({ id, data, image }) => {
+      await updateItem(id, toItemPayload(data))
+      await applyImageChange(id, image)
+    },
     onSuccess: () => { qc.invalidateQueries({ queryKey: ['items'] }); setEditItem(null) },
-    onError: (e) => setMutErr(apiErr(e, t)),
+    onError: (e) => { qc.invalidateQueries({ queryKey: ['items'] }); setMutErr(apiErr(e, t)) },
   })
 
   const deleteItemMutation = useMutation({
@@ -240,7 +334,10 @@ export default function Menu() {
             {filteredItems.map((item) => (
               <div key={item.id} className="bg-card rounded-xl border border-border p-4 flex flex-col gap-2">
                 <div className="flex items-start justify-between gap-2">
-                  <p className="text-sm font-semibold text-slate-800 leading-snug">{item.name}</p>
+                  <div className="flex items-start gap-3 min-w-0">
+                    <ItemThumb src={item.image_url} alt={item.name} size={48} />
+                    <p className="text-sm font-semibold text-slate-800 leading-snug">{item.name}</p>
+                  </div>
                   {canEdit && (
                     <div className="flex items-center gap-1 shrink-0">
                       <button
@@ -263,7 +360,14 @@ export default function Menu() {
                   <p className="text-xs text-muted line-clamp-2">{item.description}</p>
                 )}
 
-                <p className="text-base font-bold text-brand-600">{currency(item.price)}</p>
+                <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                  <p className="text-base font-bold text-brand-600">{currency(item.price)}</p>
+                  {item.wholesale_price != null && (
+                    <p className="text-xs font-medium text-purple-700">
+                      {t('menu.wholesale_short')}: {currency(item.wholesale_price)}
+                    </p>
+                  )}
+                </div>
 
                 {/* Availability toggle */}
                 <button
@@ -320,7 +424,7 @@ export default function Menu() {
         <ItemForm
           categories={categories}
           initial={{ category_id: effectiveCategory }}
-          onSubmit={(data) => createItemMutation.mutate(data)}
+          onSubmit={(data, image) => createItemMutation.mutate({ data, image })}
           loading={createItemMutation.isPending}
         />
       </Modal>
@@ -332,7 +436,7 @@ export default function Menu() {
           <ItemForm
             categories={categories}
             initial={editItem}
-            onSubmit={(data) => updateItemMutation.mutate({ id: editItem.id, data })}
+            onSubmit={(data, image) => updateItemMutation.mutate({ id: editItem.id, data, image })}
             loading={updateItemMutation.isPending}
           />
         )}

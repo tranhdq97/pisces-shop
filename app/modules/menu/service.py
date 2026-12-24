@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime, timezone
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -6,6 +7,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import AppException
 from app.modules.menu.models import Category, MenuItem
 from app.modules.menu.schemas import CategoryCreate, CategoryUpdate, MenuItemCreate, MenuItemUpdate
+
+# The UI resizes to ~128px WebP (a few KB); this cap only rejects un-resized uploads.
+MAX_ITEM_IMAGE_BYTES = 20 * 1024
+
+
+def _sniff_image_mime(data: bytes) -> str | None:
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    return None
 
 
 class MenuService:
@@ -102,7 +116,10 @@ class MenuService:
 
     async def update_item(self, item_id: uuid.UUID, payload: MenuItemUpdate) -> MenuItem:
         item = await self.get_item(item_id)
-        for field, value in payload.model_dump(exclude_none=True).items():
+        changes = payload.model_dump(exclude_none=True)
+        if "wholesale_price" in payload.model_fields_set:
+            changes["wholesale_price"] = payload.wholesale_price
+        for field, value in changes.items():
             setattr(item, field, value)
         await self._db.flush()
         await self._db.refresh(item)
@@ -114,6 +131,48 @@ class MenuService:
         await self._db.flush()
         await self._db.refresh(item)
         return item
+
+    async def set_item_image(self, item_id: uuid.UUID, data: bytes) -> MenuItem:
+        if not data:
+            raise AppException(status_code=422, detail="Empty image.", code="image_empty")
+        if len(data) > MAX_ITEM_IMAGE_BYTES:
+            raise AppException(
+                status_code=413,
+                detail=f"Image must be at most {MAX_ITEM_IMAGE_BYTES // 1024} KB.",
+                code="image_too_large",
+            )
+        mime = _sniff_image_mime(data)
+        if mime is None:
+            raise AppException(
+                status_code=415,
+                detail="Only WebP, JPEG or PNG images are allowed.",
+                code="image_unsupported_type",
+            )
+        item = await self.get_item(item_id)
+        item.image_data = data
+        item.image_mime = mime
+        item.image_updated_at = datetime.now(timezone.utc)
+        await self._db.flush()
+        await self._db.refresh(item)
+        return item
+
+    async def clear_item_image(self, item_id: uuid.UUID) -> MenuItem:
+        item = await self.get_item(item_id)
+        item.image_data = None
+        item.image_mime = None
+        item.image_updated_at = None
+        await self._db.flush()
+        await self._db.refresh(item)
+        return item
+
+    async def get_item_image(self, item_id: uuid.UUID) -> tuple[bytes, str]:
+        result = await self._db.execute(
+            select(MenuItem.image_data, MenuItem.image_mime).where(MenuItem.id == item_id)
+        )
+        row = result.one_or_none()
+        if row is None or row.image_data is None:
+            raise AppException(status_code=404, detail="Image not found.", code="image_not_found")
+        return row.image_data, row.image_mime or "application/octet-stream"
 
     async def delete_item(self, item_id: uuid.UUID) -> None:
         item = await self.get_item(item_id)

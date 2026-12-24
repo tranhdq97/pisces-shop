@@ -56,7 +56,9 @@ class DashboardService:
         completed = orders_completed
 
         total_revenue = Decimal("0")
-        item_totals: dict[str, dict] = defaultdict(lambda: {"name": "", "qty": 0, "revenue": Decimal("0")})
+        item_totals: dict[str, dict] = defaultdict(
+            lambda: {"name": "", "qty": 0, "revenue": Decimal("0"), "cost": None, "cost_complete": True}
+        )
         hour_counts: dict[int, int] = defaultdict(int)
         total_items_sold = 0
 
@@ -96,6 +98,12 @@ class DashboardService:
                 item_totals[key]["name"] = line.get("name", "")
                 item_totals[key]["qty"] += line.get("qty", 0)
                 item_totals[key]["revenue"] += line_revenue
+                unit_cost = line.get("unit_cost")
+                if unit_cost is None:
+                    item_totals[key]["cost_complete"] = False
+                else:
+                    line_cost = Decimal(str(unit_cost)) * line.get("qty", 0)
+                    item_totals[key]["cost"] = (item_totals[key]["cost"] or Decimal("0")) + line_cost
                 total_items_sold += line.get("qty", 0)
 
             if order.created_by_id:
@@ -120,17 +128,21 @@ class DashboardService:
         cancellation_rate = (len(cancelled) / total_orders * 100) if total_orders > 0 else 0.0
         avg_items_per_order = (total_items_sold / len(completed)) if completed else 0.0
 
+        def _top_item(iid: str) -> TopItem:
+            data = item_totals[iid]
+            cost = data["cost"]
+            return TopItem(
+                item_id=iid,
+                name=data["name"],
+                total_qty=data["qty"],
+                total_revenue=data["revenue"],
+                total_cost=cost.quantize(Decimal("0.01")) if cost is not None else None,
+                cost_complete=data["cost_complete"],
+            )
+
         # ── Top items ─────────────────────────────────────────────────────────
         top_items = sorted(
-            [
-                TopItem(
-                    item_id=iid,
-                    name=data["name"],
-                    total_qty=data["qty"],
-                    total_revenue=data["revenue"],
-                )
-                for iid, data in item_totals.items()
-            ],
+            [_top_item(iid) for iid in item_totals],
             key=lambda x: x.total_qty,
             reverse=True,
         )[:10]
@@ -160,14 +172,7 @@ class DashboardService:
                     cat_id, cat_name = item_to_cat.get(item, ("other", "Other"))
                     if cat_id not in cat_items:
                         cat_items[cat_id] = {"name": cat_name, "items": []}
-                    cat_items[cat_id]["items"].append(
-                        TopItem(
-                            item_id=item,
-                            name=item_totals[item]["name"],
-                            total_qty=item_totals[item]["qty"],
-                            total_revenue=item_totals[item]["revenue"],
-                        )
-                    )
+                    cat_items[cat_id]["items"].append(_top_item(item))
 
                 top_items_by_category = sorted(
                     [

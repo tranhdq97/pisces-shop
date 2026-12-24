@@ -4,6 +4,7 @@ from sqlalchemy import Boolean, DateTime, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.base_model import Base
+from app.core.enums import PriceTier
 
 
 class User(Base):
@@ -20,6 +21,10 @@ class User(Base):
     )
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     is_approved: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # 'retail' | 'wholesale' — set by superadmin; wholesale users may sell at MenuItem.wholesale_price.
+    price_tier: Mapped[str] = mapped_column(
+        String(20), default=PriceTier.RETAIL, server_default=PriceTier.RETAIL.value, nullable=False
+    )
 
     # Password-reset (admin-initiated, no email)
     reset_token_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)

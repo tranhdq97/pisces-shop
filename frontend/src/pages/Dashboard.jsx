@@ -44,6 +44,8 @@ const CUSTOM_IDX = PRESET_DEFS.length - 1
 const currency = (n) =>
   Number(n).toLocaleString('vi-VN', { style: 'currency', currency: 'VND' })
 
+const sumNullable = (a, b) => (a == null && b == null ? null : Number(a ?? 0) + Number(b ?? 0))
+
 const fmtMinutes = (mins) => {
   if (!mins || mins <= 0) return '—'
   const total   = Math.round(mins)
@@ -259,9 +261,19 @@ export default function Dashboard() {
   })
 
   // ── Column defs ─────────────────────────────────────────────────────────────
+  const fmtCost = (cost, complete) => {
+    if (cost == null) return <span className="text-muted" title={t('dash.cost_missing_hint')}>—</span>
+    return (
+      <span title={complete ? undefined : t('dash.cost_missing_hint')}>
+        {currency(cost)}{!complete && <span className="text-amber-600"> *</span>}
+      </span>
+    )
+  }
+
   const topItemCols = [
     { key: 'name',          label: t('dash.col_item') },
     { key: 'total_qty',     label: t('dash.col_qty') },
+    { key: 'total_cost',    label: t('dash.col_cost'), render: (r) => fmtCost(r.total_cost, r.cost_complete) },
     { key: 'total_revenue', label: t('dash.col_revenue'), render: (r) => currency(r.total_revenue) },
   ]
 
@@ -317,6 +329,8 @@ export default function Dashboard() {
     if (existing) {
       existing.total_qty += item.total_qty
       existing.total_revenue = Number(existing.total_revenue) + Number(item.total_revenue)
+      existing.total_cost = sumNullable(existing.total_cost, item.total_cost)
+      existing.cost_complete = existing.cost_complete && item.cost_complete
     } else {
       acc.push({ ...item })
     }
@@ -328,6 +342,21 @@ export default function Dashboard() {
     : []
   const safeIdx = Math.min(activeCat, Math.max(displayCats.length - 1, 0))
   const currentCatItems = displayCats[safeIdx]?.items ?? []
+  const catTotals = currentCatItems.reduce(
+    (acc, r) => ({
+      qty: acc.qty + r.total_qty,
+      cost: sumNullable(acc.cost, r.total_cost),
+      costComplete: acc.costComplete && r.cost_complete && r.total_cost != null,
+      revenue: acc.revenue + Number(r.total_revenue),
+    }),
+    { qty: 0, cost: null, costComplete: true, revenue: 0 },
+  )
+  const catFooter = {
+    name: t('dash.total_row'),
+    total_qty: catTotals.qty,
+    total_cost: fmtCost(catTotals.cost, catTotals.costComplete),
+    total_revenue: currency(catTotals.revenue),
+  }
 
   // ── Staff tabs ────────────────────────────────────────────────────────────
   const staffPerf = data?.staff_performance ?? []
@@ -524,7 +553,10 @@ export default function Dashboard() {
                   active={safeIdx}
                   onSelect={setActiveCat}
                 />
-                <Table columns={topItemCols} rows={currentCatItems} emptyText={t('dash.no_sales')} />
+                <Table columns={topItemCols} rows={currentCatItems} emptyText={t('dash.no_sales')} footer={catFooter} />
+                {!catTotals.costComplete && currentCatItems.length > 0 && (
+                  <p className="px-4 py-2 text-xs text-amber-700">* {t('dash.cost_missing_hint')}</p>
+                )}
               </>
             )}
           </CollapsibleSection>

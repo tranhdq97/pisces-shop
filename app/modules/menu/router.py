@@ -1,6 +1,6 @@
 import uuid
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, File, Query, Response, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -14,7 +14,7 @@ from app.modules.menu.schemas import (
     MenuItemRead,
     MenuItemUpdate,
 )
-from app.modules.menu.service import MenuService
+from app.modules.menu.service import MAX_ITEM_IMAGE_BYTES, MenuService
 from app.modules.recipes.availability import max_orderable_qty_by_menu_item
 
 router = APIRouter(prefix="/menu", tags=["Menu"])
@@ -109,11 +109,12 @@ async def list_items(
     max_map = await max_orderable_qty_by_menu_item(db, [i.id for i in items])
     out: list[MenuItemRead] = []
     for i in items:
-        base = MenuItemRead.model_validate(i).model_dump()
         mx = max_map.get(i.id)
-        base["max_orderable_qty"] = mx
-        base["ingredients_available"] = mx is None or mx >= 1
-        out.append(MenuItemRead(**base))
+        out.append(
+            MenuItemRead.model_validate(i).model_copy(
+                update={"max_orderable_qty": mx, "ingredients_available": mx is None or mx >= 1}
+            )
+        )
     return out
 
 
@@ -145,6 +146,49 @@ async def toggle_availability(
     service = MenuService(db)
     item = await service.toggle_availability(item_id, available)
     return MenuItemRead.model_validate(item)
+
+
+@router.put(
+    "/items/{item_id}/image",
+    response_model=MenuItemRead,
+    dependencies=[_menu_edit],
+)
+async def upload_item_image(
+    item_id: uuid.UUID,
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+) -> MenuItemRead:
+    """Store a small thumbnail (client resizes first; server caps size and checks format)."""
+    raw = await file.read(MAX_ITEM_IMAGE_BYTES + 1)
+    item = await MenuService(db).set_item_image(item_id, raw)
+    return MenuItemRead.model_validate(item)
+
+
+@router.delete(
+    "/items/{item_id}/image",
+    response_model=MenuItemRead,
+    dependencies=[_menu_edit],
+)
+async def delete_item_image(
+    item_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+) -> MenuItemRead:
+    item = await MenuService(db).clear_item_image(item_id)
+    return MenuItemRead.model_validate(item)
+
+
+@router.get("/items/{item_id}/image")
+async def get_item_image(
+    item_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Public so plain <img> tags work; URLs carry ?v=<timestamp> so the cache can be immutable."""
+    data, mime = await MenuService(db).get_item_image(item_id)
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
 
 
 @router.delete(

@@ -11,15 +11,42 @@ import { getRoles, getAvailablePermissions, createRole, assignPermissions, delet
 import { useT } from '../i18n'
 import { apiErr } from '../api/apiErr'
 
-// Group permission keys by namespace for cleaner display
+// Display order + grouping. Payment is its own group so it can be granted
+// independently of order editing; unknown permissions land in "other".
+const PERM_GROUPS = [
+  ['orders',     ['orders.view', 'orders.edit', 'orders.start']],
+  ['payment',    ['tables.pay', 'cashier.view', 'cashier.manage']],
+  ['tables',     ['tables.view', 'tables.edit', 'tables.clear']],
+  ['menu',       ['menu.view', 'menu.edit']],
+  ['recipe',     ['recipe.view', 'recipe.edit']],
+  ['inventory',  ['inventory.view', 'inventory.edit']],
+  ['sop',        ['sop.view', 'sop.edit', 'sop.violation_review']],
+  ['payroll',    ['payroll.hours_submit', 'payroll.hours_approve', 'payroll.view', 'payroll.edit']],
+  ['financials', ['financials.view', 'financials.edit']],
+  ['dashboard',  ['dashboard.view']],
+  ['users',      ['users.manage']],
+  ['roles',      ['roles.manage']],
+]
+
 function groupPerms(perms) {
-  const groups = {}
-  perms.forEach((p) => {
-    const ns = p.split('.')[0]
-    if (!groups[ns]) groups[ns] = []
-    groups[ns].push(p)
-  })
+  const available = new Set(perms)
+  const placed = new Set()
+  const groups = []
+  for (const [key, keys] of PERM_GROUPS) {
+    const present = keys.filter((p) => available.has(p))
+    present.forEach((p) => placed.add(p))
+    if (present.length) groups.push([key, present])
+  }
+  const rest = perms.filter((p) => !placed.has(p))
+  if (rest.length) groups.push(['other', rest])
   return groups
+}
+
+/** Translated label, falling back to the raw permission code when no translation exists. */
+function permLabel(t, p) {
+  const key = `perm.${p.replace('.', '_')}`
+  const label = t(key)
+  return label === key ? p : label
 }
 
 // ── Permission checkbox group ─────────────────────────────────────────────────
@@ -27,12 +54,15 @@ function PermissionEditor({ allPerms, selected, onChange, readonly }) {
   const { t } = useT()
   const groups = groupPerms(allPerms)
   return (
-    <div className="space-y-3">
-      {Object.entries(groups).map(([ns, perms]) => (
+    <div className="space-y-4">
+      {groups.map(([ns, perms]) => (
         <div key={ns}>
-          <p className="text-xs font-semibold uppercase tracking-wide text-muted mb-1.5 capitalize">
+          <p className="text-xs font-semibold uppercase tracking-wide text-muted mb-1.5">
             {t(`perm.group_${ns}`)}
           </p>
+          {ns === 'payment' && (
+            <p className="text-xs text-slate-500 mb-2">{t('perm.group_payment_hint')}</p>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
             {perms.map((p) => (
               <label key={p} className={`flex items-center gap-2.5 px-3 py-2 rounded-lg border cursor-pointer transition-colors ${
@@ -54,7 +84,7 @@ function PermissionEditor({ allPerms, selected, onChange, readonly }) {
                   }}
                   className="w-4 h-4 shrink-0 accent-brand-500"
                 />
-                <span className="text-sm text-slate-700">{t(`perm.${p.replace('.', '_')}`)}</span>
+                <span className="text-sm text-slate-700">{permLabel(t, p)}</span>
               </label>
             ))}
           </div>
@@ -66,6 +96,7 @@ function PermissionEditor({ allPerms, selected, onChange, readonly }) {
 
 // ── Role card ─────────────────────────────────────────────────────────────────
 function RoleCard({ role, allPerms, onRefresh }) {
+  const { t } = useT()
   const [expanded, setExpanded] = useState(false)
   const [localPerms, setLocalPerms] = useState(role.permissions)
   const [dirty, setDirty] = useState(false)
@@ -97,9 +128,9 @@ function RoleCard({ role, allPerms, onRefresh }) {
           {expanded ? <ChevronDown size={16} className="text-muted" /> : <ChevronRight size={16} className="text-muted" />}
           <span className="font-semibold text-slate-800 capitalize">{role.name}</span>
           {role.is_system && (
-            <span className="text-xs bg-slate-100 text-slate-500 px-2 py-0.5 rounded-full">system</span>
+            <span className="text-xs bg-slate-100 text-slate-500 px-2 py-0.5 rounded-full">{t('roles.system')}</span>
           )}
-          <span className="text-xs text-muted ml-2">{role.permissions.length} permissions</span>
+          <span className="text-xs text-muted ml-2">{t('roles.perm_count', { n: role.permissions.length })}</span>
         </button>
         {!role.is_system && (
           <button
@@ -127,16 +158,19 @@ function RoleCard({ role, allPerms, onRefresh }) {
                 size="sm"
                 onClick={() => { setLocalPerms(role.permissions); setDirty(false) }}
               >
-                Discard
+                {t('roles.discard')}
               </Button>
               <Button
                 size="sm"
                 onClick={() => saveMutation.mutate()}
                 disabled={saveMutation.isPending}
               >
-                {saveMutation.isPending ? 'Saving…' : 'Save permissions'}
+                {saveMutation.isPending ? t('common.saving') : t('roles.save_perms')}
               </Button>
             </div>
+          )}
+          {saveMutation.isError && (
+            <p className="text-sm text-red-600">{apiErr(saveMutation.error, t)}</p>
           )}
         </div>
       )}
@@ -144,16 +178,16 @@ function RoleCard({ role, allPerms, onRefresh }) {
       {/* Delete confirm */}
       {confirmDelete && (
         <div className="border-t border-border px-4 py-3 bg-red-50 flex items-center justify-between gap-3">
-          <p className="text-sm text-red-700">Delete role <strong>{role.name}</strong>? This cannot be undone.</p>
+          <p className="text-sm text-red-700">{t('roles.delete_confirm', { name: role.name })}</p>
           <div className="flex gap-2 shrink-0">
-            <Button variant="secondary" size="sm" onClick={() => setConfirmDelete(false)}>Cancel</Button>
+            <Button variant="secondary" size="sm" onClick={() => setConfirmDelete(false)}>{t('common.cancel')}</Button>
             <Button
               variant="danger"
               size="sm"
               onClick={() => deleteMutation.mutate()}
               disabled={deleteMutation.isPending}
             >
-              {deleteMutation.isPending ? 'Deleting…' : 'Delete'}
+              {deleteMutation.isPending ? t('roles.deleting') : t('common.delete')}
             </Button>
           </div>
         </div>
@@ -204,10 +238,10 @@ export default function Roles() {
       <div className="flex items-center justify-between mb-6">
         <p className="text-sm text-muted flex items-center gap-2">
           <ShieldCheck size={16} />
-          {roles.length} role{roles.length !== 1 ? 's' : ''}
+          {t('roles.count', { n: roles.length })}
         </p>
         <Button size="sm" onClick={() => { setFormErr(''); setAddOpen(true) }}>
-          <Plus size={16} /> New Role
+          <Plus size={16} /> {t('roles.new_btn')}
         </Button>
       </div>
 
@@ -225,13 +259,13 @@ export default function Roles() {
       )}
 
       {/* New Role modal */}
-      <Modal open={addOpen} onClose={() => setAddOpen(false)} title="New Role">
+      <Modal open={addOpen} onClose={() => setAddOpen(false)} title={t('roles.new_modal')}>
         <form
           onSubmit={(e) => { e.preventDefault(); createMutation.mutate() }}
           className="space-y-4"
         >
           <Input
-            label="Role name (lowercase, e.g. cashier)"
+            label={t('roles.name_label')}
             placeholder="cashier"
             value={newName}
             onChange={(e) => setNewName(e.target.value.toLowerCase())}
@@ -239,18 +273,18 @@ export default function Roles() {
             autoFocus
           />
           <Input
-            label="Description (optional)"
+            label={t('roles.desc_label')}
             value={newDesc}
             onChange={(e) => setNewDesc(e.target.value)}
           />
           <div>
-            <p className="text-sm font-medium text-slate-700 mb-2">Permissions</p>
+            <p className="text-sm font-medium text-slate-700 mb-2">{t('roles.perms_label')}</p>
             <PermissionEditor allPerms={allPerms} selected={newPerms} onChange={setNewPerms} />
           </div>
           {formErr && <p className="text-sm text-red-500">{formErr}</p>}
           <div className="flex justify-end pt-2">
             <Button type="submit" disabled={createMutation.isPending}>
-              {createMutation.isPending ? 'Creating…' : 'Create Role'}
+              {createMutation.isPending ? t('roles.creating') : t('roles.create_btn')}
             </Button>
           </div>
         </form>

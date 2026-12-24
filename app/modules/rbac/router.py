@@ -29,6 +29,12 @@ async def list_available_permissions() -> list[str]:
     return sorted(ALL_PERMISSIONS)
 
 
+@router.get("/assignable", response_model=list[str])
+async def list_assignable_roles(db: AsyncSession = Depends(get_db)) -> list[str]:
+    """Role names selectable at registration / role change (public; names only)."""
+    return await RBACService(db).list_assignable_role_names()
+
+
 @router.get("", response_model=list[RoleRead], dependencies=[_roles_manage])
 async def list_roles(db: AsyncSession = Depends(get_db)) -> list[RoleRead]:
     svc = RBACService(db)

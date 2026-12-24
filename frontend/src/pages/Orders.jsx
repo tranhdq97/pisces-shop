@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Plus, Clock, Ban, Pencil, User, Trash2, Download, CheckCircle2, Tag, Banknote, Armchair, ShoppingBag, Settings } from 'lucide-react'
+import { Plus, Clock, Ban, Pencil, User, Trash2, Download, CheckCircle2, Tag, Banknote, Armchair, ShoppingBag } from 'lucide-react'
 import Layout from '../components/Layout'
 import Modal from '../components/Modal'
 import Button from '../components/Button'
@@ -10,7 +10,8 @@ import Input from '../components/Input'
 import MoneyInput from '../components/MoneyInput'
 import Spinner from '../components/Spinner'
 import DineInFloor from '../components/DineInFloor'
-import { getOrders, getOrderFormDefaults, patchOrderFormDefaults, createOrder, updateStatus, updateOrderItems, deleteOrder, serveOrderItem, patchOrderDiscount, getOrderPayment, payTakeawayOrder } from '../api/orders'
+import ItemThumb from '../components/ItemThumb'
+import { getOrders, getOrderFormDefaults, createOrder, updateStatus, updateOrder, deleteOrder, serveOrderItem, patchOrderDiscount, getOrderPayment, payTakeawayOrder } from '../api/orders'
 import { updatePayment } from '../api/cashier'
 import { getCategories, getItems } from '../api/menu'
 import { getRecipe } from '../api/recipes'
@@ -55,6 +56,56 @@ function orderTotals(order) {
   }
   const subtotal = (order?.details ?? []).reduce((s, d) => s + Number(d.subtotal), 0)
   return { subtotal, discountAmount: 0, total: subtotal, hasDiscount: false }
+}
+
+/** Mirrors backend resolve_price_tier: wholesale-tier users and superadmins may pick wholesale. */
+function canSellWholesale(user) {
+  if (user?.can_sell_wholesale === true) return true
+  return user?.price_tier === 'wholesale' || user?.role === 'superadmin'
+}
+
+function defaultPriceTier(user) {
+  return user?.price_tier === 'wholesale' ? 'wholesale' : 'retail'
+}
+
+/** Items without a wholesale price fall back to retail, same as the server. */
+function effectivePrice(item, tier) {
+  return tier === 'wholesale' && item?.wholesale_price != null
+    ? Number(item.wholesale_price)
+    : Number(item?.price ?? 0)
+}
+
+function orderPriceTier(order) {
+  return (order?.details ?? []).some((d) => d.price_tier === 'wholesale') ? 'wholesale' : 'retail'
+}
+
+function PriceTierToggle({ value, onChange, t }) {
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="text-sm font-medium text-slate-700">{t('orders.price_tier_label')}</span>
+      <div role="radiogroup" className="inline-flex rounded-lg border border-border p-0.5 bg-white">
+        {['retail', 'wholesale'].map((opt) => {
+          const active = value === opt
+          return (
+            <button
+              key={opt}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              onClick={() => onChange(opt)}
+              className={`px-3 py-1 rounded-md text-xs font-medium transition-colors ${
+                active
+                  ? opt === 'wholesale' ? 'bg-purple-600 text-white' : 'bg-slate-700 text-white'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              {t(`users.price_tier_${opt}`)}
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
 }
 
 /** Cart line: { qty, ingredientAdjustments?: { [stockItemId]: number } } */
@@ -157,7 +208,7 @@ const DEFAULT_PAYMENT_METHOD = 'transfer'
 
 // ──────────────────────────────────────────────────────────────────────────────
 function OrderCard({
-  order, onAction, onEditItems, onEditDiscount, onEditPayment, onDelete, onCancelCompleted,
+  order, onAction, onEditOrder, onDelete, onCancelCompleted,
   onServeItem, onPayTakeaway, servingItem, t, canEdit, canStart, canPay, isSuperadmin, usersMap,
 }) {
   const [serveDialog, setServeDialog] = useState(null) // { itemId, name, remaining }
@@ -195,8 +246,7 @@ function OrderCard({
     if (a.perm === 'superadmin') return isSuperadmin
     return canEdit
   })
-  const canEditItems = canEdit && (order.status === 'pending' || order.status === 'in_progress')
-  const canEditDiscount = canEdit && order.status !== 'cancelled'
+  const canEditOrder = canEditOrderFor(order, { canEdit, isSuperadmin })
 
   return (
     <>
@@ -218,6 +268,9 @@ function OrderCard({
             )}
           </div>
           <div className="flex items-center gap-1 flex-wrap justify-end">
+            {orderPriceTier(order) === 'wholesale' && (
+              <Badge color="purple">{t('users.price_tier_wholesale')}</Badge>
+            )}
             {order.order_flow === 'takeaway' && (
               <Badge color="purple">{t('orders.flow_takeaway')}</Badge>
             )}
@@ -305,19 +358,9 @@ function OrderCard({
             )}
           </div>
           <div className="flex flex-wrap gap-2">
-            {order.status === 'completed' && isSuperadmin && (
-              <Button size="sm" variant="secondary" onClick={() => onEditPayment(order)}>
-                <Banknote size={13} /> {t('orders.edit_payment')}
-              </Button>
-            )}
-            {canEditDiscount && (
-              <Button size="sm" variant="secondary" onClick={() => onEditDiscount(order)}>
-                <Tag size={13} /> {t('orders.edit_discount')}
-              </Button>
-            )}
-            {canEditItems && (
-              <Button size="sm" variant="secondary" onClick={() => onEditItems(order)}>
-                <Pencil size={13} /> {t('orders.edit_items')}
+            {canEditOrder && (
+              <Button size="sm" variant="secondary" onClick={() => onEditOrder(order)}>
+                <Pencil size={13} /> {t('orders.edit_order')}
               </Button>
             )}
             {showTakeawayPay && (
@@ -506,7 +549,7 @@ function IngredientCustomizePanel({ itemId, itemName, cart, setCart, t }) {
   )
 }
 
-function ItemSelector({ categories, items, cart, setCart, t }) {
+function ItemSelector({ categories, items, cart, setCart, t, priceTier = 'retail' }) {
   const [search, setSearch] = useState('')
   const [activeCat, setActiveCat] = useState(null)
   const [customizeItemId, setCustomizeItemId] = useState(null)
@@ -585,9 +628,23 @@ function ItemSelector({ categories, items, cart, setCart, t }) {
                   stockOk ? 'hover:bg-slate-50' : 'bg-slate-50/80 opacity-75'
                 }`}
               >
-                <div className="min-w-0 pr-2">
+                <div className="flex items-center gap-3 min-w-0 pr-2">
+                <ItemThumb src={item.image_url} alt={item.name} size={40} />
+                <div className="min-w-0">
                   <p className={`text-sm ${stockOk ? 'text-slate-700' : 'text-slate-500'}`}>{item.name}</p>
-                  <p className="text-xs text-muted">{currency(item.price)}</p>
+                  {priceTier === 'wholesale' && item.wholesale_price != null ? (
+                    <p className="text-xs">
+                      <span className="font-medium text-purple-700">{currency(item.wholesale_price)}</span>
+                      <span className="ml-1.5 text-muted line-through">{currency(item.price)}</span>
+                    </p>
+                  ) : (
+                    <p className="text-xs text-muted">
+                      {currency(item.price)}
+                      {priceTier === 'wholesale' && (
+                        <span className="ml-1.5 text-amber-700">({t('orders.no_wholesale_price')})</span>
+                      )}
+                    </p>
+                  )}
                   {cap != null && stockOk && (
                     <p className="text-xs text-slate-500 mt-0.5">{t('orders.max_portions_stock', { n: cap })}</p>
                   )}
@@ -597,6 +654,7 @@ function ItemSelector({ categories, items, cart, setCart, t }) {
                   {hasCustom && (
                     <p className="text-xs font-medium text-amber-700 mt-0.5">{t('orders.ingredients_customized')}</p>
                   )}
+                </div>
                 </div>
                 <div className="flex items-center gap-2 flex-shrink-0">
                   {qty > 0 && (
@@ -652,6 +710,14 @@ function ItemSelector({ categories, items, cart, setCart, t }) {
 // ──────────────────────────────────────────────────────────────────────────────
 function NewOrderModal({ open, onClose, t, defaultOrderFlow, forceFlow, prefillTableId }) {
   const qc = useQueryClient()
+  const { user, refreshUser } = useAuth()
+  const showTierToggle = canSellWholesale(user)
+  const canPay = user?.permissions?.includes('tables.pay')
+  const userTier = user?.price_tier
+  useEffect(() => {
+    if (open) refreshUser?.()
+  }, [open, refreshUser])
+  const [priceTier, setPriceTier] = useState(() => defaultPriceTier(user))
   const [tableId, setTableId] = useState('')
   const [orderFlow, setOrderFlow] = useState('dine_in')
   const [note, setNote]       = useState('')
@@ -679,11 +745,12 @@ function NewOrderModal({ open, onClose, t, defaultOrderFlow, forceFlow, prefillT
 
   useEffect(() => {
     if (!open) return
+    setPriceTier(defaultPriceTier({ price_tier: userTier }))
     if (forceFlow) setOrderFlow(forceFlow)
     else if (defaultOrderFlow) setOrderFlow(defaultOrderFlow)
     if (prefillTableId) setTableId(prefillTableId)
     else if (forceFlow === 'takeaway') setTableId('')
-  }, [open, forceFlow, defaultOrderFlow, prefillTableId])
+  }, [open, forceFlow, defaultOrderFlow, prefillTableId, userTier])
 
   useEffect(() => {
     if (!open) {
@@ -704,7 +771,7 @@ function NewOrderModal({ open, onClose, t, defaultOrderFlow, forceFlow, prefillT
   const cartSubtotal = Object.keys(cart).reduce((s, id) => {
     const item = items.find((i) => i.id === id)
     const qty = cartEntryQty(cart, id)
-    return s + (item ? Number(item.price) * qty : 0)
+    return s + (item ? effectivePrice(item, priceTier) * qty : 0)
   }, 0)
   const previewDisc = previewDiscountAmount(
     cartSubtotal,
@@ -773,6 +840,7 @@ function NewOrderModal({ open, onClose, t, defaultOrderFlow, forceFlow, prefillT
       const body = isTakeaway
         ? { order_flow: 'takeaway', note: note || undefined, details }
         : { order_flow: 'dine_in', table_id: tableId, note: note || undefined, details }
+      body.price_tier = showTierToggle ? priceTier : 'retail'
       if (isTakeaway && withPayment) {
         body.payment_method = paymentMethod
         if (paymentMethod === 'mixed') body.cash_amount = mixedCashNum
@@ -880,7 +948,9 @@ function NewOrderModal({ open, onClose, t, defaultOrderFlow, forceFlow, prefillT
             </div>
           ))}
 
-        <ItemSelector categories={categories} items={items} cart={cart} setCart={setCart} t={t} />
+        {showTierToggle && <PriceTierToggle value={priceTier} onChange={setPriceTier} t={t} />}
+
+        <ItemSelector categories={categories} items={items} cart={cart} setCart={setCart} t={t} priceTier={priceTier} />
 
         <div>
           <p className="text-sm font-medium text-slate-700 mb-2">{t('orders.discount_mode')}</p>
@@ -933,7 +1003,7 @@ function NewOrderModal({ open, onClose, t, defaultOrderFlow, forceFlow, prefillT
           onChange={(e) => setNote(e.target.value)}
         />
 
-        {isTakeaway && (
+        {isTakeaway && canPay && (
           <div className="rounded-xl border border-border px-4 py-3 space-y-3">
             <div className="flex gap-2 flex-wrap">
               <button
@@ -1138,293 +1208,198 @@ function TakeawayPayModal({ open, onClose, order, t }) {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-function EditDiscountModal({ open, onClose, order, t }) {
-  const qc = useQueryClient()
-  const [mode, setMode] = useState('none')
-  const [val, setVal] = useState('')
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
-
-  useEffect(() => {
-    if (!open || !order) return
-    if (!order.discount_type) {
-      setMode('none')
-      setVal('')
-    } else {
-      setMode(order.discount_type)
-      setVal(
-        order.discount_value != null
-          ? order.discount_type === 'fixed'
-            ? Number(order.discount_value)
-            : String(order.discount_value)
-          : '',
-      )
-    }
-    setError('')
-  }, [open, order?.id])
-
-  const { subtotal: baseSub } = orderTotals(order ?? {})
-  const previewDisc = previewDiscountAmount(baseSub, mode === 'none' ? null : mode, val)
-  const previewTotal = roundMoney(baseSub - previewDisc)
-
-  const submit = async (e) => {
-    e.preventDefault()
-    setError('')
-    if (!order) return
-    let body
-    if (mode === 'none') {
-      body = { discount_type: null, discount_value: null }
-    } else if (mode === 'percent') {
-      if (val === '') {
-        setError(t('orders.err_discount_pct'))
-        return
-      }
-      const p = Number(val)
-      if (Number.isNaN(p) || p < 0 || p > 100) {
-        setError(t('orders.err_discount_pct'))
-        return
-      }
-      body = { discount_type: 'percent', discount_value: p }
-    } else {
-      if (val === '') {
-        setError(t('orders.err_discount_fixed'))
-        return
-      }
-      const f = Number(val)
-      if (Number.isNaN(f) || f < 0) {
-        setError(t('orders.err_discount_fixed'))
-        return
-      }
-      body = { discount_type: 'fixed', discount_value: f }
-    }
-    setBusy(true)
-    try {
-      await patchOrderDiscount(order.id, body)
-      qc.invalidateQueries({ queryKey: ['orders'] })
-      qc.invalidateQueries({ queryKey: ['table-orders'] })
-      onClose()
-    } catch (err) {
-      setError(apiErr(err, t))
-    } finally {
-      setBusy(false)
-    }
+function discountStateFromOrder(order) {
+  if (!order?.discount_type) return { mode: 'none', val: '' }
+  if (order.discount_value == null) return { mode: order.discount_type, val: '' }
+  return {
+    mode: order.discount_type,
+    val: order.discount_type === 'fixed'
+      ? Number(order.discount_value)
+      : String(order.discount_value),
   }
+}
 
-  if (!order) return null
+/** Returns `{ body }` for PATCH /discount, or `{ error }` when the input is invalid. */
+function buildDiscountBody(mode, val, t) {
+  if (mode === 'none') return { body: { discount_type: null, discount_value: null } }
+  if (val === '') {
+    return { error: t(mode === 'percent' ? 'orders.err_discount_pct' : 'orders.err_discount_fixed') }
+  }
+  const n = Number(val)
+  if (mode === 'percent') {
+    if (Number.isNaN(n) || n < 0 || n > 100) return { error: t('orders.err_discount_pct') }
+    return { body: { discount_type: 'percent', discount_value: n } }
+  }
+  if (Number.isNaN(n) || n < 0) return { error: t('orders.err_discount_fixed') }
+  return { body: { discount_type: 'fixed', discount_value: n } }
+}
 
-  const title =
-    order.order_flow === 'takeaway'
-      ? t('orders.discount_modal_title')
-      : `${t('orders.discount_modal_title')} — ${t('orders.table', { n: order.table_name ?? '' })}`
+function sameDiscount(body, order) {
+  const curType = order?.discount_type ?? null
+  const curVal = order?.discount_value != null ? Number(order.discount_value) : null
+  return body.discount_type === curType
+    && (body.discount_type == null || Number(body.discount_value) === curVal)
+}
 
+function DiscountFields({ mode, setMode, val, setVal, order, t }) {
   return (
-    <Modal open={open} onClose={onClose} title={title} maxWidth="max-w-md">
-      <form onSubmit={submit} className="space-y-4">
-        <div>
-          <p className="text-sm font-medium text-slate-700 mb-2">{t('orders.discount_mode')}</p>
-          <div className="flex gap-2 flex-wrap mb-2">
-            {(['none', 'percent', 'fixed']).map((m) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => {
-                  const prev = mode
-                  if (m === 'none') {
-                    setVal('')
-                  } else if (prev !== m) {
-                    if (m === 'fixed' && order.discount_type === 'fixed')
-                      setVal(Number(order.discount_value))
-                    else if (m === 'percent' && order.discount_type === 'percent')
-                      setVal(order.discount_value != null ? String(order.discount_value) : '')
-                    else setVal('')
-                  }
-                  setMode(m)
-                }}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-                  mode === m
-                    ? 'bg-brand-500 text-white border-brand-500'
-                    : 'bg-white text-slate-600 border-border hover:bg-slate-50'
-                }`}
-              >
-                {t(`orders.discount_${m}`)}
-              </button>
-            ))}
-          </div>
-          {mode !== 'none' && (
-            mode === 'fixed' ? (
-              <MoneyInput
-                value={val}
-                onValueChange={setVal}
-                placeholder={t('orders.discount_value_ph_fixed')}
-                className="h-10 rounded-lg border-border px-3"
-              />
-            ) : (
-              <input
-                type="number"
-                min={0}
-                max={100}
-                step={0.01}
-                placeholder={t('orders.discount_value_ph_pct')}
-                value={val}
-                onChange={(e) => setVal(e.target.value)}
-                className="w-full h-10 rounded-lg border border-border px-3 text-sm outline-none focus:border-brand-500"
-              />
-            )
-          )}
-        </div>
-        {previewDisc > 0 && (
-          <div className="text-sm text-muted space-y-0.5 rounded-lg bg-slate-50 border border-border px-3 py-2">
-            <div className="flex justify-between gap-2">
-              <span>{t('orders.subtotal')}</span>
-              <span className="font-medium text-slate-700">{currency(baseSub)}</span>
-            </div>
-            <div className="flex justify-between gap-2 text-amber-800">
-              <span>{t('orders.discount_line')}</span>
-              <span className="font-medium">−{currency(previewDisc)}</span>
-            </div>
-            <div className="flex justify-between gap-2 pt-1 font-bold text-slate-800">
-              <span>{t('orders.total')}</span>
-              <span>{currency(previewTotal)}</span>
-            </div>
-          </div>
-        )}
-        {error && <p className="text-sm text-red-600 whitespace-pre-line">{error}</p>}
-        <div className="flex justify-end gap-2 pt-2">
-          <Button type="button" variant="secondary" onClick={onClose} disabled={busy}>
-            {t('common.cancel')}
-          </Button>
-          <Button type="submit" disabled={busy}>
-            {busy ? t('common.saving') : t('common.save')}
-          </Button>
-        </div>
-      </form>
-    </Modal>
+    <div>
+      <p className="text-sm font-medium text-slate-700 mb-2">{t('orders.edit_discount')}</p>
+      <div className="flex gap-2 flex-wrap mb-2">
+        {(['none', 'percent', 'fixed']).map((m) => (
+          <button
+            key={m}
+            type="button"
+            onClick={() => {
+              if (m === 'none') setVal('')
+              else if (mode !== m) {
+                const init = discountStateFromOrder(order)
+                setVal(init.mode === m ? init.val : '')
+              }
+              setMode(m)
+            }}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+              mode === m
+                ? 'bg-brand-500 text-white border-brand-500'
+                : 'bg-white text-slate-600 border-border hover:bg-slate-50'
+            }`}
+          >
+            {t(`orders.discount_${m}`)}
+          </button>
+        ))}
+      </div>
+      {mode === 'fixed' && (
+        <MoneyInput
+          value={val}
+          onValueChange={setVal}
+          placeholder={t('orders.discount_value_ph_fixed')}
+          className="h-10 rounded-lg border-border px-3"
+        />
+      )}
+      {mode === 'percent' && (
+        <input
+          type="number"
+          min={0}
+          max={100}
+          step={0.01}
+          placeholder={t('orders.discount_value_ph_pct')}
+          value={val}
+          onChange={(e) => setVal(e.target.value)}
+          className="w-full h-10 rounded-lg border border-border px-3 text-sm outline-none focus:border-brand-500"
+        />
+      )}
+    </div>
   )
 }
 
+function PaymentFields({ payment, isLoading, paymentMethod, setPaymentMethod, mixedCash, setMixedCash, t }) {
+  if (isLoading) return <div className="py-4 flex justify-center"><Spinner /></div>
+  if (!payment) return <p className="text-sm text-muted">{t('orders.payment_not_found')}</p>
+  const total = Number(payment.total_amount)
+  const mixedCashNum = mixedCash === '' ? 0 : Number(mixedCash)
+  return (
+    <div className="space-y-2 rounded-lg border border-border p-3">
+      <p className="text-sm font-semibold text-slate-700">{t('orders.edit_payment')}</p>
+      <p className="text-sm text-slate-600">
+        {t('orders.payment_modal_total', { amount: currency(total) })}
+      </p>
+      <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+        {t('orders.payment_edit_warn')}
+      </p>
+      <div className="flex flex-wrap gap-3">
+        {PAYMENT_METHODS.map((m) => (
+          <label key={m} className="flex items-center gap-1.5 text-sm cursor-pointer">
+            <input
+              type="radio"
+              name="editPaymentMethod"
+              value={m}
+              checked={paymentMethod === m}
+              onChange={() => { setPaymentMethod(m); setMixedCash('') }}
+              className="accent-brand-500"
+            />
+            {t(`tables.payment_${m}`)}
+          </label>
+        ))}
+      </div>
+      {paymentMethod === 'mixed' && (
+        <div className="space-y-2">
+          <label className="text-sm text-slate-600">{t('tables.mixed_cash_label')}</label>
+          <MoneyInput value={mixedCash} onValueChange={setMixedCash} />
+          {mixedCashNum > 0 && (
+            <p className="text-sm text-slate-600">
+              {t('tables.mixed_transfer_part', { amount: currency(Math.max(total - mixedCashNum, 0)) })}
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Non-cancelled orders are editable; paid (completed) ones only by a superadmin. */
+function canEditOrderFor(order, { canEdit, isSuperadmin }) {
+  if (!canEdit || !order || order.status === 'cancelled') return false
+  return order.status !== 'completed' || isSuperadmin
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
-function EditPaymentModal({ open, onClose, order, t }) {
+const ITEM_EDITABLE_STATUSES = ['pending', 'in_progress']
+
+function orderTitle(order, t) {
+  return order.order_flow === 'takeaway'
+    ? t('orders.flow_takeaway')
+    : t('orders.table', { n: order.table_name ?? '' })
+}
+
+function EditOrderModal({ open, onClose, order, t }) {
   const qc = useQueryClient()
+  const { user, refreshUser } = useAuth()
+  const showTierToggle = canSellWholesale(user)
+  const isSuperadmin = user?.role === 'superadmin'
+  useEffect(() => {
+    if (open) refreshUser?.()
+  }, [open, refreshUser])
+  const [error, setError] = useState('')
+  const [submitBusy, setSubmitBusy] = useState(false)
+  const [note, setNote] = useState('')
+  const [discountMode, setDiscountMode] = useState('none')
+  const [discountVal, setDiscountVal] = useState('')
   const [paymentMethod, setPaymentMethod] = useState(DEFAULT_PAYMENT_METHOD)
   const [mixedCash, setMixedCash] = useState('')
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
+  const itemsEditable = ITEM_EDITABLE_STATUSES.includes(order?.status)
+  const showPayment = order?.status === 'completed' && isSuperadmin
 
-  const { data: payment, isLoading } = useQuery({
+  const { data: payment, isLoading: paymentLoading } = useQuery({
     queryKey: ['order-payment', order?.id],
     queryFn: () => getOrderPayment(order.id),
-    enabled: open && !!order?.id,
+    enabled: open && showPayment && !!order?.id,
   })
 
   useEffect(() => {
     if (!payment) return
     setPaymentMethod(payment.payment_method)
-    setMixedCash(
-      payment.payment_method === 'mixed' ? String(Number(payment.cash_amount)) : '',
-    )
-    setError('')
+    setMixedCash(payment.payment_method === 'mixed' ? String(Number(payment.cash_amount)) : '')
   }, [payment?.id, payment?.payment_method, payment?.cash_amount])
 
-  const total = payment ? Number(payment.total_amount) : 0
-  const mixedCashNum = mixedCash === '' ? 0 : Number(mixedCash)
-  const mixedTransfer = Math.max(total - mixedCashNum, 0)
-  const canSave =
-    payment
-    && (paymentMethod !== 'mixed' || (mixedCashNum > 0 && mixedCashNum < total))
+  useEffect(() => {
+    const d = discountStateFromOrder(order)
+    setDiscountMode(d.mode)
+    setDiscountVal(d.val)
+  }, [order?.id, order?.discount_type, order?.discount_value])
+  const currentTier = orderPriceTier(order)
+  // Re-pricing follows the editor: a retail-only editor saves the order at retail.
+  const [priceTier, setPriceTier] = useState('retail')
+  useEffect(() => {
+    setPriceTier(showTierToggle ? currentTier : 'retail')
+  }, [order?.id, currentTier, showTierToggle])
+  const tierWillChange = itemsEditable && priceTier !== currentTier
 
-  const submit = async (e) => {
-    e.preventDefault()
-    if (!payment || !canSave) return
-    setBusy(true)
-    setError('')
-    try {
-      const body = { payment_method: paymentMethod }
-      if (paymentMethod === 'mixed') body.cash_amount = mixedCashNum
-      await updatePayment(payment.id, body)
-      qc.invalidateQueries({ queryKey: ['cashier-shift'] })
-      qc.invalidateQueries({ queryKey: ['cashier-shifts'] })
-      qc.invalidateQueries({ queryKey: ['order-payment', order.id] })
-      onClose()
-    } catch (err) {
-      setError(apiErr(err, t))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  if (!order) return null
-
-  const title =
-    order.order_flow === 'takeaway'
-      ? t('orders.payment_modal_title')
-      : `${t('orders.payment_modal_title')} — ${t('orders.table', { n: order.table_name ?? '' })}`
-
-  return (
-    <Modal open={open} onClose={onClose} title={title} maxWidth="max-w-md">
-      {isLoading ? (
-        <div className="py-10 flex justify-center"><Spinner /></div>
-      ) : !payment ? (
-        <p className="text-sm text-muted py-6 text-center">{t('orders.payment_not_found')}</p>
-      ) : (
-        <form onSubmit={submit} className="space-y-4">
-          <p className="text-sm text-slate-600">
-            {t('orders.payment_modal_total', { amount: currency(total) })}
-          </p>
-          <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-            {t('orders.payment_edit_warn')}
-          </p>
-          <div>
-            <p className="text-sm font-semibold text-slate-700 mb-2">{t('tables.payment_method_label')}</p>
-            <div className="flex flex-wrap gap-3">
-              {PAYMENT_METHODS.map((m) => (
-                <label key={m} className="flex items-center gap-1.5 text-sm cursor-pointer">
-                  <input
-                    type="radio"
-                    name="editPaymentMethod"
-                    value={m}
-                    checked={paymentMethod === m}
-                    onChange={() => { setPaymentMethod(m); setMixedCash('') }}
-                    className="accent-brand-500"
-                  />
-                  {t(`tables.payment_${m}`)}
-                </label>
-              ))}
-            </div>
-          </div>
-          {paymentMethod === 'mixed' && (
-            <div className="space-y-2">
-              <label className="text-sm text-slate-600">{t('tables.mixed_cash_label')}</label>
-              <MoneyInput value={mixedCash} onValueChange={setMixedCash} />
-              {mixedCashNum > 0 && (
-                <p className="text-sm text-slate-600">
-                  {t('tables.mixed_transfer_part', { amount: currency(mixedTransfer) })}
-                </p>
-              )}
-            </div>
-          )}
-          {error && <p className="text-sm text-red-600">{error}</p>}
-          <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="secondary" onClick={onClose} disabled={busy}>
-              {t('common.cancel')}
-            </Button>
-            <Button type="submit" disabled={busy || !canSave}>
-              {busy ? t('common.saving') : t('common.save')}
-            </Button>
-          </div>
-        </form>
-      )}
-    </Modal>
-  )
-}
-
-// ──────────────────────────────────────────────────────────────────────────────
-function EditItemsModal({ open, onClose, order, t }) {
-  const qc = useQueryClient()
-  const [error, setError] = useState('')
-  const [submitBusy, setSubmitBusy] = useState(false)
-
-  const { data: categories = [] } = useQuery({ queryKey: ['categories'], queryFn: getCategories })
-  const { data: items = [] }      = useQuery({ queryKey: ['items', 'available'], queryFn: () => getItems(true) })
+  const { data: categories = [] } = useQuery({
+    queryKey: ['categories'], queryFn: getCategories, enabled: itemsEditable,
+  })
+  const { data: items = [] } = useQuery({
+    queryKey: ['items', 'available'], queryFn: () => getItems(true), enabled: itemsEditable,
+  })
 
   // Pre-populate cart from existing order details; reset when order changes
   const [cart, setCart] = useState({})
@@ -1437,58 +1412,97 @@ function EditItemsModal({ open, onClose, order, t }) {
     setCart(clampCartToMaxStock(raw, items))
   }, [order?.id, items])
 
-  const total = Object.keys(cart).reduce((s, id) => {
-    const item = items.find((i) => i.id === id)
-    const qty = cartEntryQty(cart, id)
-    return s + (item ? Number(item.price) * qty : 0)
-  }, 0)
+  useEffect(() => {
+    setNote(order?.note ?? '')
+    setError('')
+  }, [order?.id, order?.note])
 
-  const mutation = useMutation({
-    mutationFn: (details) => updateOrderItems(order.id, details),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['orders'] })
-      qc.invalidateQueries({ queryKey: ['table-orders'] })
-      qc.invalidateQueries({ queryKey: ['items', 'available'] })
-      onClose()
-      setError('')
-    },
-  })
+  const subtotal = itemsEditable
+    ? Object.keys(cart).reduce((s, id) => {
+        const item = items.find((i) => i.id === id)
+        const qty = cartEntryQty(cart, id)
+        return s + (item ? effectivePrice(item, priceTier) * qty : 0)
+      }, 0)
+    : orderTotals(order).subtotal
+  const previewDisc = previewDiscountAmount(
+    subtotal,
+    discountMode === 'none' ? null : discountMode,
+    discountVal,
+  )
+  const total = roundMoney(subtotal - previewDisc)
+
+  /** Validated item lines for PATCH /items, or null after setting an error. */
+  const buildDetails = async () => {
+    const entries = Object.keys(cart).filter((id) => cartEntryQty(cart, id) > 0)
+    if (entries.length === 0) { setError(t('orders.err_items')); return null }
+    await qc.fetchQuery({ queryKey: ['items', 'available'], queryFn: () => getItems(true) })
+    const fresh = qc.getQueryData(['items', 'available']) ?? items
+    const nextCart = clampCartToMaxStock({ ...cart }, fresh)
+    setCart(nextCart)
+    const details = cartToDetails(nextCart)
+    if (details.length === 0) { setError(t('orders.err_items')); return null }
+    for (const d of details) {
+      const row = fresh.find((i) => i.id === d.item_id)
+      if (!row || row.ingredients_available === false) {
+        setError(t('orders.sold_out_ingredients'))
+        return null
+      }
+      const cap =
+        row.max_orderable_qty != null && row.max_orderable_qty !== undefined
+          ? Math.max(0, Number(row.max_orderable_qty))
+          : null
+      if (cap != null && d.qty > cap) {
+        setError(t('orders.err_qty_exceeds_stock', { name: row.name, n: cap }))
+        return null
+      }
+    }
+    return details
+  }
 
   const submit = async (e) => {
     e.preventDefault()
     setError('')
-    const entries = Object.keys(cart).filter((id) => cartEntryQty(cart, id) > 0)
-    if (entries.length === 0) { setError(t('orders.err_items')); return }
+
+    const disc = buildDiscountBody(discountMode, discountVal, t)
+    if (disc.error) { setError(disc.error); return }
+    const discountChanged = !sameDiscount(disc.body, order)
+
+    const mixedCashNum = mixedCash === '' ? 0 : Number(mixedCash)
+    const paymentChanged = showPayment && !!payment && (
+      paymentMethod !== payment.payment_method
+      || (paymentMethod === 'mixed' && mixedCashNum !== Number(payment.cash_amount))
+    )
+    if (paymentChanged && paymentMethod === 'mixed'
+      && !(mixedCashNum > 0 && mixedCashNum < Number(payment.total_amount))) {
+      setError(t('tables.mixed_cash_invalid'))
+      return
+    }
+
+    const nextNote = note.trim() || null
+    const noteChanged = nextNote !== (order.note ?? null)
+
     setSubmitBusy(true)
     try {
-      await qc.fetchQuery({
-        queryKey: ['items', 'available'],
-        queryFn: () => getItems(true),
-      })
-      const fresh = qc.getQueryData(['items', 'available']) ?? items
-      const nextCart = clampCartToMaxStock({ ...cart }, fresh)
-      setCart(nextCart)
-      const details = cartToDetails(nextCart)
-      if (details.length === 0) {
-        setError(t('orders.err_items'))
-        return
+      if (itemsEditable) {
+        const details = await buildDetails()
+        if (!details) return
+        await updateOrder(order.id, { details, price_tier: priceTier, note: nextNote })
+      } else if (noteChanged) {
+        await updateOrder(order.id, { note: nextNote })
       }
-      for (const d of details) {
-        const row = fresh.find((i) => i.id === d.item_id)
-        if (!row || row.ingredients_available === false) {
-          setError(t('orders.sold_out_ingredients'))
-          return
-        }
-        const cap =
-          row.max_orderable_qty != null && row.max_orderable_qty !== undefined
-            ? Math.max(0, Number(row.max_orderable_qty))
-            : null
-        if (cap != null && d.qty > cap) {
-          setError(t('orders.err_qty_exceeds_stock', { name: row.name, n: cap }))
-          return
-        }
+      if (discountChanged) await patchOrderDiscount(order.id, disc.body)
+      if (paymentChanged) {
+        const body = { payment_method: paymentMethod }
+        if (paymentMethod === 'mixed') body.cash_amount = mixedCashNum
+        await updatePayment(payment.id, body)
+        qc.invalidateQueries({ queryKey: ['cashier-shift'] })
+        qc.invalidateQueries({ queryKey: ['cashier-shifts'] })
+        qc.invalidateQueries({ queryKey: ['order-payment', order.id] })
       }
-      await mutation.mutateAsync(details)
+      qc.invalidateQueries({ queryKey: ['orders'] })
+      qc.invalidateQueries({ queryKey: ['table-orders'] })
+      qc.invalidateQueries({ queryKey: ['items', 'available'] })
+      onClose()
     } catch (err) {
       setError(apiErr(err, t))
     } finally {
@@ -1499,85 +1513,79 @@ function EditItemsModal({ open, onClose, order, t }) {
   if (!order) return null
 
   return (
-    <Modal open={open} onClose={onClose} title={`${t('orders.edit_items')} — ${t('orders.table', { n: order.table_name ?? '' })}`} maxWidth="max-w-xl">
+    <Modal open={open} onClose={onClose} title={`${t('orders.edit_order')} — ${orderTitle(order, t)}`} maxWidth="max-w-xl">
       <form onSubmit={submit} className="space-y-4">
-        <ItemSelector categories={categories} items={items} cart={cart} setCart={setCart} t={t} />
+        {itemsEditable && showTierToggle && (
+          <PriceTierToggle value={priceTier} onChange={setPriceTier} t={t} />
+        )}
+        {tierWillChange && (
+          <p className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+            {t('orders.price_tier_change_warn', {
+              from: t(`users.price_tier_${currentTier}`),
+              to: t(`users.price_tier_${priceTier}`),
+            })}
+          </p>
+        )}
+        {itemsEditable ? (
+          <ItemSelector categories={categories} items={items} cart={cart} setCart={setCart} t={t} priceTier={priceTier} />
+        ) : (
+          <div>
+            <ul className="text-sm text-slate-600 space-y-1">
+              {order.details.map((d) => (
+                <li key={d.item_id} className="flex justify-between gap-2">
+                  <span>{d.qty}× {d.name}</span>
+                  <span className="text-muted">{currency(d.subtotal)}</span>
+                </li>
+              ))}
+            </ul>
+            <p className="text-xs text-muted mt-2">{t('orders.items_locked_hint')}</p>
+          </div>
+        )}
+        <Input
+          label={t('orders.note_opt')}
+          placeholder={t('orders.note_ph')}
+          value={note}
+          maxLength={500}
+          onChange={(e) => setNote(e.target.value)}
+        />
+        <DiscountFields
+          mode={discountMode}
+          setMode={setDiscountMode}
+          val={discountVal}
+          setVal={setDiscountVal}
+          order={order}
+          t={t}
+        />
+        {showPayment && (
+          <PaymentFields
+            payment={payment}
+            isLoading={paymentLoading}
+            paymentMethod={paymentMethod}
+            setPaymentMethod={setPaymentMethod}
+            mixedCash={mixedCash}
+            setMixedCash={setMixedCash}
+            t={t}
+          />
+        )}
         {error && (
           <p className="text-sm text-red-600 whitespace-pre-line leading-relaxed">{error}</p>
         )}
-        <div className="flex items-center justify-between pt-2 border-t border-border">
-          <p className="font-bold text-slate-800">{t('orders.total')} {currency(total)}</p>
+        <div className="flex items-center justify-between gap-3 pt-2 border-t border-border">
+          <div className="text-sm">
+            {previewDisc > 0 && (
+              <p className="text-muted">
+                {t('orders.subtotal')} {currency(subtotal)}
+                <span className="text-amber-800"> · −{currency(previewDisc)}</span>
+              </p>
+            )}
+            <p className="font-bold text-slate-800">{t('orders.total')} {currency(total)}</p>
+          </div>
           <Button type="submit" disabled={submitBusy}>
-            {submitBusy ? t('orders.saving_items') : t('orders.save_items')}
+            {submitBusy ? t('orders.saving_items') : t('orders.save_order')}
           </Button>
         </div>
       </form>
     </Modal>
-  )
-}
-
-// ──────────────────────────────────────────────────────────────────────────────
-function OrderDefaultsPanel({ t, defaultFlow }) {
-  const qc = useQueryClient()
-  const [pick, setPick] = useState('dine_in')
-  const [savedFlash, setSavedFlash] = useState('')
-
-  useEffect(() => {
-    if (defaultFlow) setPick(defaultFlow)
-  }, [defaultFlow])
-
-  const dirty = defaultFlow != null && pick !== defaultFlow
-  const saveMut = useMutation({
-    mutationFn: () => patchOrderFormDefaults({ default_order_flow: pick }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['order-form-defaults'] })
-      setSavedFlash(t('orders.default_saved'))
-      window.setTimeout(() => setSavedFlash(''), 2500)
-    },
-  })
-
-  const isTakeaway = pick === 'takeaway'
-
-  return (
-    <div className="w-full flex flex-wrap items-center gap-3 rounded-xl border border-border bg-card px-4 py-3 mb-4 text-sm">
-      <div className="flex items-center gap-2 text-slate-700 min-w-0">
-        <Settings size={16} className="text-muted flex-shrink-0" aria-hidden />
-        <span className="font-medium">{t('orders.shop_default_title')}</span>
-      </div>
-      <div className="flex gap-2 flex-wrap">
-        <button
-          type="button"
-          onClick={() => setPick('dine_in')}
-          className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-            !isTakeaway
-              ? 'bg-brand-500 text-white border-brand-500'
-              : 'bg-white text-slate-600 border-border hover:bg-slate-50'
-          }`}
-        >
-          {t('orders.flow_dine_in')}
-        </button>
-        <button
-          type="button"
-          onClick={() => setPick('takeaway')}
-          className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-            isTakeaway
-              ? 'bg-brand-500 text-white border-brand-500'
-              : 'bg-white text-slate-600 border-border hover:bg-slate-50'
-          }`}
-        >
-          {t('orders.flow_takeaway')}
-        </button>
-      </div>
-      <Button
-        size="sm"
-        variant="secondary"
-        disabled={!dirty || saveMut.isPending}
-        onClick={() => saveMut.mutate()}
-      >
-        {saveMut.isPending ? t('common.saving') : t('orders.shop_default_save')}
-      </Button>
-      {savedFlash && <span className="text-xs text-emerald-600 font-medium">{savedFlash}</span>}
-    </div>
   )
 }
 
@@ -1612,8 +1620,6 @@ export default function Orders() {
   const [newOrderOpen, setNewOrderOpen] = useState(false)
   const [prefillTableId, setPrefillTableId] = useState('')
   const [editOrder, setEditOrder] = useState(null)
-  const [editDiscountOrder, setEditDiscountOrder] = useState(null)
-  const [editPaymentOrder, setEditPaymentOrder] = useState(null)
   const [payTakeawayOrderState, setPayTakeawayOrderState] = useState(null)
   const [confirmDelOrder, setConfirmDelOrder] = useState(null)
   const [cancelCompletedOrder, setCancelCompletedOrder] = useState(null)
@@ -1734,9 +1740,7 @@ export default function Orders() {
       isSuperadmin={isSuperadmin}
       usersMap={usersMap}
       onAction={(id, status) => mutation.mutate({ id, status })}
-      onEditItems={(o) => setEditOrder(o)}
-      onEditDiscount={(o) => setEditDiscountOrder(o)}
-      onEditPayment={(o) => setEditPaymentOrder(o)}
+      onEditOrder={(o) => setEditOrder(o)}
       onPayTakeaway={(o) => setPayTakeawayOrderState(o)}
       onDelete={(id) => setConfirmDelOrder(id)}
       onCancelCompleted={(o) => { setMutErr(''); setCancelCompletedRestoreStock(true); setCancelCompletedOrder(o) }}
@@ -1747,10 +1751,6 @@ export default function Orders() {
 
   return (
     <Layout title={t('nav.orders')}>
-      {isSuperadmin && (
-        <OrderDefaultsPanel t={t} defaultFlow={orderFormDefaults?.default_order_flow} />
-      )}
-
       <div className="flex gap-1 bg-card rounded-lg border border-border p-1 mb-4 w-fit">
         <button
           type="button"
@@ -1925,19 +1925,7 @@ export default function Orders() {
         order={payTakeawayOrderState}
         t={t}
       />
-      <EditItemsModal open={!!editOrder} onClose={() => setEditOrder(null)} order={editOrder} t={t} />
-      <EditDiscountModal
-        open={!!editDiscountOrder}
-        onClose={() => setEditDiscountOrder(null)}
-        order={editDiscountOrder}
-        t={t}
-      />
-      <EditPaymentModal
-        open={!!editPaymentOrder}
-        onClose={() => setEditPaymentOrder(null)}
-        order={editPaymentOrder}
-        t={t}
-      />
+      <EditOrderModal open={!!editOrder} onClose={() => setEditOrder(null)} order={editOrder} t={t} />
 
       <Modal open={!!confirmDelOrder} onClose={() => setConfirmDelOrder(null)} title="">
         <p className="text-sm text-slate-700 mb-6">{t('orders.delete_confirm')}</p>

@@ -27,6 +27,21 @@ class RBACService:
         result = await self._db.execute(select(Role).order_by(Role.name))
         return list(result.scalars().all())
 
+    async def list_assignable_role_names(self) -> list[str]:
+        """Roles a user can register as or be moved to (everything except superadmin)."""
+        result = await self._db.execute(
+            select(Role.name).where(Role.name != "superadmin").order_by(Role.name)
+        )
+        return list(result.scalars().all())
+
+    async def ensure_assignable_role(self, name: str) -> None:
+        if name not in await self.list_assignable_role_names():
+            raise AppException(
+                status_code=422,
+                detail=f"Role '{name}' does not exist or cannot be assigned.",
+                code="invalid_role",
+            )
+
     async def get_role(self, name: str) -> Role:
         result = await self._db.execute(select(Role).where(Role.name == name))
         role = result.scalar_one_or_none()

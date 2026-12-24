@@ -1,12 +1,14 @@
 import uuid
 from datetime import date
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.core.enums import PriceTier, UserRole
 from app.core.exceptions import AppException
+from app.modules.auth.models import User
 from app.modules.inventory.schemas import StockEntryCreate
 from app.modules.inventory.service import InventoryService
 from app.modules.menu.models import MenuItem
@@ -29,6 +31,7 @@ from app.modules.orders.ingredients import (
 from app.modules.orders.totals import validate_stored_discount
 from app.modules.orders.shop_settings_service import ShopSettingsService
 from app.modules.recipes.availability import plan_order_lines_demand, raise_insufficient_ingredients
+from app.modules.recipes.service import recipe_unit_costs
 from app.modules.recipes.substitutes import (
     load_recipe_lines_with_stock,
     load_stock_balances,
@@ -43,12 +46,44 @@ def _order_inventory_note(order_id: uuid.UUID, action: str) -> str:
     return f"{action} #{str(order_id)[:8]}"
 
 
+def resolve_price_tier(requested: PriceTier | None, seller: User | None) -> PriceTier:
+    """Wholesale is allowed for wholesale-tier users and superadmins; default is the seller's tier."""
+    seller_tier = PriceTier(seller.price_tier) if seller is not None else PriceTier.RETAIL
+    if requested is None:
+        return seller_tier
+    if requested == PriceTier.WHOLESALE:
+        allowed = seller is not None and (
+            seller_tier == PriceTier.WHOLESALE or seller.role == UserRole.SUPERADMIN
+        )
+        if not allowed:
+            raise AppException(
+                status_code=403,
+                detail="You are not allowed to sell at wholesale prices.",
+                code="wholesale_not_allowed",
+            )
+    return requested
+
+
+def ensure_paid_order_editable(order: Order, actor: User | None) -> None:
+    """Paid (completed) orders can only be edited by a superadmin."""
+    if order.status == OrderStatus.COMPLETED and (
+        actor is None or actor.role != UserRole.SUPERADMIN
+    ):
+        raise AppException(
+            status_code=403,
+            detail="Only a superadmin can edit a paid order.",
+            code="paid_order_superadmin_only",
+        )
+
+
 class OrderService:
     def __init__(self, db: AsyncSession) -> None:
         self._db = db
 
-    async def _lock_details(self, items: list, *, locale: str = "en") -> list[dict]:
-        """Validate each item_id against available menu items, stock vs recipes, and lock prices."""
+    async def _lock_details(
+        self, items: list, *, locale: str = "en", price_tier: PriceTier = PriceTier.RETAIL
+    ) -> list[dict]:
+        """Validate items against menu and stock, then lock price (per tier) and recipe cost."""
         menu_by_id: dict[uuid.UUID, MenuItem] = {}
         item_ids = list(dict.fromkeys(item_req.item_id for item_req in items))
         for item_id in item_ids:
@@ -78,10 +113,17 @@ class OrderService:
         if shortages:
             raise_insufficient_ingredients(shortages, locale=locale)
 
+        unit_costs = await recipe_unit_costs(self._db, item_ids)
+
         locked: list[dict] = []
         for item_req, line_demand in zip(items, per_line_demand, strict=True):
             menu_item = menu_by_id[item_req.item_id]
-            unit_price = float(menu_item.price)
+            if price_tier == PriceTier.WHOLESALE and menu_item.wholesale_price is not None:
+                line_tier = PriceTier.WHOLESALE
+                unit_price = float(menu_item.wholesale_price)
+            else:
+                line_tier = PriceTier.RETAIL
+                unit_price = float(menu_item.price)
             recipe_lines = recipe_by_item[item_req.item_id]
             effective = resolve_effective_quantities(recipe_lines, item_req.ingredient_adjustments)
 
@@ -95,6 +137,8 @@ class OrderService:
                 "qty": item_req.qty,
                 "unit_price": unit_price,
                 "subtotal": round(unit_price * item_req.qty, 2),
+                "price_tier": line_tier.value,
+                "unit_cost": unit_costs.get(item_req.item_id),
                 "prep_complexity": menu_item.prep_complexity,
                 "prep_minutes": menu_item.prep_minutes,
                 "served_qty": 0,
@@ -155,7 +199,9 @@ class OrderService:
                     created_by="system",
                 )
 
-    async def create_order(self, payload: OrderCreate, *, locale: str = "en") -> Order:
+    async def create_order(
+        self, payload: OrderCreate, *, locale: str = "en", seller: User | None = None
+    ) -> Order:
         default_flow = await ShopSettingsService(self._db).get_default_order_flow()
         flow = payload.order_flow or default_flow
         if flow == OrderFlow.TAKEAWAY and payload.table_id is not None:
@@ -186,7 +232,8 @@ class OrderService:
                     code="table_not_active",
                 )
 
-        locked_details = await self._lock_details(payload.details, locale=locale)
+        tier = resolve_price_tier(payload.price_tier, seller)
+        locked_details = await self._lock_details(payload.details, locale=locale, price_tier=tier)
 
         dtype, dval = validate_stored_discount(
             payload.discount_type.value if payload.discount_type else None,
@@ -282,8 +329,15 @@ class OrderService:
         )
         total = count_result.scalar_one()
 
+        ordering = [Order.created_at.desc()]
+        if order_flow == OrderFlow.TAKEAWAY:
+            settled = case(
+                (Order.status.in_([OrderStatus.COMPLETED, OrderStatus.CANCELLED]), 1),
+                else_=0,
+            )
+            ordering.insert(0, settled)
         query = (
-            query.order_by(Order.created_at.desc())
+            query.order_by(*ordering)
             .offset(skip)
             .limit(limit)
             .options(selectinload(Order.table))
@@ -412,26 +466,47 @@ class OrderService:
         )
         return result.scalar_one(), warnings
 
-    async def update_items(self, order_id: uuid.UUID, payload: OrderUpdateItems, *, locale: str = "en") -> Order:
+    async def update_items(
+        self,
+        order_id: uuid.UUID,
+        payload: OrderUpdateItems,
+        *,
+        locale: str = "en",
+        seller: User | None = None,
+    ) -> Order:
         order = await self.get_order(order_id)
-        if order.status not in {OrderStatus.PENDING, OrderStatus.IN_PROGRESS}:
-            raise AppException(
-                status_code=409,
-                detail=f"Cannot edit items on a '{order.status}' order.",
-                code="order_not_editable",
-            )
-        old_details = [dict(d) for d in order.details]
-        await self._inventory_apply_for_details(old_details, order.id, deduct=False)
-        locked_details = await self._lock_details(payload.details, locale=locale)
-        await self._inventory_apply_for_details(locked_details, order.id, deduct=True)
-        order.details = locked_details
-        flag_modified(order, "details")
+        ensure_paid_order_editable(order, seller)
+        if payload.details is not None:
+            if order.status not in {OrderStatus.PENDING, OrderStatus.IN_PROGRESS}:
+                raise AppException(
+                    status_code=409,
+                    detail=f"Cannot edit items on a '{order.status}' order.",
+                    code="order_not_editable",
+                )
+            tier = resolve_price_tier(payload.price_tier, seller)
+            old_details = [dict(d) for d in order.details]
+            await self._inventory_apply_for_details(old_details, order.id, deduct=False)
+            locked_details = await self._lock_details(payload.details, locale=locale, price_tier=tier)
+            await self._inventory_apply_for_details(locked_details, order.id, deduct=True)
+            order.details = locked_details
+            flag_modified(order, "details")
+        if "note" in payload.model_fields_set:
+            if order.status == OrderStatus.CANCELLED:
+                raise AppException(
+                    status_code=409,
+                    detail="Cannot edit the note of a cancelled order.",
+                    code="order_not_editable",
+                )
+            order.note = (payload.note or "").strip() or None
         await self._db.flush()
         await self._db.refresh(order)
         return order
 
-    async def update_discount(self, order_id: uuid.UUID, payload: OrderUpdateDiscount) -> Order:
+    async def update_discount(
+        self, order_id: uuid.UUID, payload: OrderUpdateDiscount, *, actor: User | None = None
+    ) -> Order:
         order = await self.get_order(order_id)
+        ensure_paid_order_editable(order, actor)
         if order.status == OrderStatus.CANCELLED:
             raise AppException(
                 status_code=409,

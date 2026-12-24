@@ -17,5 +17,14 @@ export const updateItem = (id, data) => client.patch(`/menu/items/${id}`, data).
 
 export const deleteItem = (id) => client.delete(`/menu/items/${id}`)
 
+export const uploadItemImage = (id, blob) => {
+  const ext = blob.type === 'image/jpeg' ? 'jpg' : 'webp'
+  const formData = new FormData()
+  formData.append('file', blob, `thumb.${ext}`)
+  return client.put(`/menu/items/${id}/image`, formData).then((r) => r.data)
+}
+
+export const deleteItemImage = (id) => client.delete(`/menu/items/${id}/image`).then((r) => r.data)
+
 export const setAvailability = (id, available) =>
   client.patch(`/menu/items/${id}/availability`, null, { params: { available } }).then((r) => r.data)

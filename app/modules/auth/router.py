@@ -14,6 +14,7 @@ from app.modules.auth.schemas import (
     Token,
     UserActiveUpdate,
     UserCreate,
+    UserPriceTierUpdate,
     UserRead,
     UserRoleUpdate,
 )
@@ -145,6 +146,21 @@ async def update_user_role(
     """Superadmin: change an approved user's role."""
     service = AuthService(db)
     user = await service.update_user_role(user_id, payload.role, current_user.id)
+    return UserRead.model_validate(user)
+
+
+@router.patch(
+    "/users/{user_id}/price-tier",
+    response_model=UserRead,
+    dependencies=[Depends(require_roles("superadmin"))],
+)
+async def update_user_price_tier(
+    user_id: uuid.UUID,
+    payload: UserPriceTierUpdate,
+    db: AsyncSession = Depends(get_db),
+) -> UserRead:
+    """Superadmin: allow a user to sell at wholesale prices (or revert to retail)."""
+    user = await AuthService(db).set_price_tier(user_id, payload.price_tier.value)
     return UserRead.model_validate(user)
 
 

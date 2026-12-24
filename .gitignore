@@ -23,3 +23,4 @@ coverage/
 docker-compose.yml
 data/about_media/
 data/about_site/
+data/backups/
