@@ -4,7 +4,6 @@ from decimal import Decimal
 from app.modules.menu.schemas import CategoryCreate, MenuItemCreate
 from app.modules.menu.service import MenuService
 
-
 # ---------------------------------------------------------------------------
 # Category PATCH (update)
 # ---------------------------------------------------------------------------
@@ -40,7 +39,7 @@ async def test_update_category_sort_order_as_manager(client, manager_token, db_s
 async def test_update_category_duplicate_name_returns_409(client, admin_token, db_session):
     """Test PATCH with duplicate name fails"""
     service = MenuService(db_session)
-    cat1 = await service.create_category(CategoryCreate(name="Cat1"))
+    await service.create_category(CategoryCreate(name="Cat1"))
     cat2 = await service.create_category(CategoryCreate(name="Cat2"))
 
     r = await client.patch(
@@ -85,7 +84,7 @@ async def test_delete_category_with_items_returns_409(client, admin_token, db_se
     """Test DELETE category with items fails with 409 (RESTRICT)"""
     service = MenuService(db_session)
     cat = await service.create_category(CategoryCreate(name="Protected"))
-    item = await service.create_item(
+    await service.create_item(
         MenuItemCreate(name="Item", price=Decimal("5.00"), category_id=cat.id)
     )
 
@@ -161,3 +160,19 @@ async def test_delete_menu_item_as_waiter_returns_403(client, waiter_token, db_s
         headers={"Authorization": f"Bearer {waiter_token}"},
     )
     assert r.status_code == 403
+
+
+async def test_update_item_moves_it_to_another_category(client, manager_token, db_session):
+    service = MenuService(db_session)
+    old = await service.create_category(CategoryCreate(name="Move from"))
+    new = await service.create_category(CategoryCreate(name="Move to"))
+    item = await service.create_item(MenuItemCreate(name="Mover", price="5.00", category_id=old.id))
+    headers = {"Authorization": f"Bearer {manager_token}"}
+
+    r = await client.patch(f"/api/v1/menu/items/{item.id}", json={"category_id": str(new.id)}, headers=headers)
+    assert r.status_code == 200
+    assert r.json()["category_id"] == str(new.id)
+
+    missing = "00000000-0000-0000-0000-000000000000"
+    r = await client.patch(f"/api/v1/menu/items/{item.id}", json={"category_id": missing}, headers=headers)
+    assert r.status_code == 404

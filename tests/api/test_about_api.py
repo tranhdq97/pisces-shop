@@ -14,21 +14,21 @@ _PNG = (
 
 @pytest.fixture
 def about_upload_dir(tmp_path, monkeypatch):
-    import app.modules.about.service as about_svc
+    from app.modules.about import storage
 
     root = tmp_path / "about_media"
     root.mkdir()
-    monkeypatch.setattr(about_svc, "ABOUT_MEDIA_DIR", root)
+    monkeypatch.setattr(storage, "ABOUT_MEDIA_DIR", root)
     return root
 
 
 @pytest.fixture
 def about_site_dir(tmp_path, monkeypatch):
-    import app.modules.about.service as about_svc
+    from app.modules.about import storage
 
     root = tmp_path / "about_site"
     root.mkdir()
-    monkeypatch.setattr(about_svc, "ABOUT_SITE_DIR", root)
+    monkeypatch.setattr(storage, "ABOUT_SITE_DIR", root)
     return root
 
 
@@ -92,7 +92,7 @@ async def test_tiktok_qr_upload_public_file_and_delete(client, superadmin_token,
     )
     assert up.status_code == 200
     payload = up.json()
-    assert payload["tiktok_qr_url"] == "/api/v1/about/files/tiktok-qr"
+    assert payload["tiktok_qr_url"].startswith("/api/v1/about/files/tiktok-qr?v=")
 
     raw = await client.get("/api/v1/about/files/tiktok-qr")
     assert raw.status_code == 200
@@ -168,3 +168,20 @@ async def test_patch_media_order(client, superadmin_token, about_upload_dir):
     media = p.json()["media"]
     assert media[0]["id"] == str(id2)
     assert media[0]["caption"] == "first"
+
+
+@pytest.mark.parametrize(
+    ("name", "size", "code"),
+    [("big.png", 1024 * 1024 + 1, "about_upload_too_large"), ("page.html", 10, "about_upload_bad_type")],
+)
+async def test_rejected_upload_leaves_no_file(
+    client, superadmin_token, about_upload_dir, monkeypatch, name, size, code
+):
+    monkeypatch.setattr("app.core.config.settings.ABOUT_UPLOAD_MAX_MIB", 1)
+    r = await client.post(
+        "/api/v1/about/media",
+        headers={"Authorization": f"Bearer {superadmin_token}"},
+        files={"file": (name, b"x" * size, "image/png")},
+    )
+    assert (r.status_code, r.json()["code"]) == (400, code)
+    assert list(about_upload_dir.iterdir()) == []

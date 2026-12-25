@@ -5,7 +5,6 @@ from decimal import Decimal
 from app.modules.menu.schemas import CategoryCreate, MenuItemCreate
 from app.modules.menu.service import MenuService
 
-
 # ---------------------------------------------------------------------------
 # Categories
 # ---------------------------------------------------------------------------
@@ -38,8 +37,11 @@ async def test_create_category_as_waiter_returns_403(client, waiter_token):
     assert r.status_code == 403
 
 
-async def test_list_categories_public(client):
-    r = await client.get("/api/v1/menu/categories")
+async def test_list_categories_requires_login(client, waiter_token):
+    assert (await client.get("/api/v1/menu/categories")).status_code == 401
+    r = await client.get(
+        "/api/v1/menu/categories", headers={"Authorization": f"Bearer {waiter_token}"}
+    )
     assert r.status_code == 200
     assert isinstance(r.json(), list)
 
@@ -69,9 +71,9 @@ async def test_create_item_as_waiter_returns_403(client, waiter_token, db_sessio
     assert r.status_code == 403
 
 
-async def test_list_items_public(client):
+async def test_list_items_requires_login(client):
     r = await client.get("/api/v1/menu/items")
-    assert r.status_code == 200
+    assert r.status_code == 401
 
 
 async def test_list_items_include_ingredients_available(client, waiter_token, db_session):

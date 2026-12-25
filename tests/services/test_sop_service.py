@@ -1,20 +1,19 @@
 """Service-layer tests for SOPService."""
 import uuid
-from datetime import date
 
 import pytest
 from sqlalchemy import select
 
 from app.core.enums import UserRole
 from app.core.exceptions import AppException
+from app.core.shop_time import shop_today
 from app.modules.sop.models import SOPCategory, SOPCompletion, SOPTask
 from app.modules.sop.schemas import SOPCategoryCreate, SOPTaskCreate
 from app.modules.sop.seed_data import SOP_MASTER_CATEGORY_NAME
 from app.modules.sop.seed_optional_sets import SOP_CHAU_CAY_CATEGORY_NAME, SOP_CHAU_CAY_TASKS
 from app.modules.sop.service import SOPService
-from tests.conftest import _make_user
 
-TODAY = date.today()
+TODAY = shop_today()
 
 
 # ---------------------------------------------------------------------------
@@ -102,7 +101,7 @@ async def test_create_sop_task(db_session):
 
 async def test_checklist_includes_role_specific_tasks(db_session, waiter_user):
     cat = await _sop_category(db_session)
-    waiter_task = await _sop_task(db_session, cat.id, role=UserRole.WAITER, title="Waiter Task")
+    await _sop_task(db_session, cat.id, role=UserRole.WAITER, title="Waiter Task")
     await _sop_task(db_session, cat.id, role=UserRole.KITCHEN, title="Kitchen Task")
 
     checklist = await SOPService(db_session).get_checklist(
@@ -150,7 +149,7 @@ async def test_checklist_completed_flag(db_session, waiter_user):
 async def test_checklist_counts_are_accurate(db_session, waiter_user):
     cat = await _sop_category(db_session)
     t1 = await _sop_task(db_session, cat.id, role=UserRole.WAITER)
-    t2 = await _sop_task(db_session, cat.id, role=UserRole.WAITER)
+    await _sop_task(db_session, cat.id, role=UserRole.WAITER)
     await SOPService(db_session).complete_task(t1.id, waiter_user.id, TODAY)
 
     checklist = await SOPService(db_session).get_checklist(

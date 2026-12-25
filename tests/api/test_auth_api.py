@@ -1,5 +1,4 @@
 """API integration tests for /auth endpoints."""
-import pytest
 
 
 # ---------------------------------------------------------------------------
@@ -123,8 +122,8 @@ async def test_list_pending_as_superadmin(client, superadmin_token):
 # ---------------------------------------------------------------------------
 
 async def test_approve_user_as_superadmin(client, superadmin_token, db_session):
-    from tests.conftest import _make_user
     from app.core.enums import UserRole
+    from tests.conftest import _make_user
     pending = await _make_user(db_session, "toppr@test.com", UserRole.WAITER, is_approved=False, is_active=False)
 
     r = await client.post(
@@ -151,8 +150,8 @@ async def test_approve_nonexistent_user_returns_404(client, superadmin_token):
 # ---------------------------------------------------------------------------
 
 async def test_reject_user_as_superadmin(client, superadmin_token, db_session):
-    from tests.conftest import _make_user
     from app.core.enums import UserRole
+    from tests.conftest import _make_user
     pending = await _make_user(db_session, "toreject@test.com", UserRole.WAITER, is_approved=False, is_active=False)
 
     r = await client.post(

@@ -171,10 +171,12 @@ class OrderRead(BaseModel):
     discount_amount: Decimal = Decimal("0")
     total: Decimal = Decimal("0")
     created_by_id: uuid.UUID | None
+    created_by_name: str | None = None
     updated_by_id: uuid.UUID | None
     created_at: datetime
     updated_at: datetime
-    deduction_warnings: list[str] = []
+    paid_at: datetime | None = None
+    paid_amount: Decimal | None = None
 
     model_config = {"from_attributes": True}
 

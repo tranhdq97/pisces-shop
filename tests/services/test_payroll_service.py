@@ -6,8 +6,7 @@ import pytest
 
 from app.core.enums import UserRole
 from app.modules.payroll.models import WorkEntryType
-from app.modules.payroll.schemas import StaffProfileUpsert, WorkEntryCreate
-from app.modules.payroll.schemas import PayrollRoleDefaultUpsert
+from app.modules.payroll.schemas import PayrollRoleDefaultUpsert, StaffProfileUpsert, WorkEntryCreate
 from app.modules.payroll.service import PayrollService
 from tests.conftest import _make_user
 

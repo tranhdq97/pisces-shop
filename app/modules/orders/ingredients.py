@@ -4,24 +4,9 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
-
 from app.core.exceptions import AppException
 from app.modules.orders.schemas import OrderIngredientAdjustment
 from app.modules.recipes.models import RecipeItem
-
-
-async def load_recipe_lines(
-    db: AsyncSession, menu_item_id: uuid.UUID
-) -> list[RecipeItem]:
-    result = await db.execute(
-        select(RecipeItem)
-        .options(selectinload(RecipeItem.stock_item))
-        .where(RecipeItem.menu_item_id == menu_item_id)
-    )
-    return list(result.scalars().all())
 
 
 def resolve_effective_quantities(

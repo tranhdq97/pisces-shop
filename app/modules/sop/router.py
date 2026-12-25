@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.permissions import Permission
 from app.core.security import get_current_user, require_permission
+from app.core.shop_time import shop_today
 from app.modules.auth.service import AuthService
 from app.modules.rbac.service import RBACService
 from app.modules.sop.schemas import (
@@ -128,7 +129,7 @@ async def delete_task(
 
 @router.get("/checklist", response_model=SOPChecklistRead)
 async def get_checklist(
-    for_date: date = Query(default_factory=date.today),
+    for_date: date = Query(default_factory=shop_today),
     db: AsyncSession = Depends(get_db),
     current_user=Depends(get_current_user),
 ) -> SOPChecklistRead:
@@ -145,7 +146,7 @@ async def get_checklist(
 @router.patch("/tasks/{task_id}/complete", status_code=status.HTTP_204_NO_CONTENT)
 async def complete_task(
     task_id: uuid.UUID,
-    for_date: date = Query(default_factory=date.today),
+    for_date: date = Query(default_factory=shop_today),
     db: AsyncSession = Depends(get_db),
     current_user=Depends(get_current_user),
 ) -> None:
@@ -157,7 +158,7 @@ async def complete_task(
 @router.delete("/tasks/{task_id}/complete", status_code=status.HTTP_204_NO_CONTENT)
 async def reset_task(
     task_id: uuid.UUID,
-    for_date: date = Query(default_factory=date.today),
+    for_date: date = Query(default_factory=shop_today),
     db: AsyncSession = Depends(get_db),
     current_user=Depends(get_current_user),
 ) -> None:

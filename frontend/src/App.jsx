@@ -1,91 +1,87 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { lazy, Suspense } from 'react'
+import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom'
+import { QueryClientProvider } from '@tanstack/react-query'
 import { AuthProvider, useAuth } from './hooks/useAuth'
-import { I18nProvider } from './i18n'
+import { I18nProvider, useT } from './i18n'
+import { queryClient } from './lib/queryClient'
+import { homePath } from './lib/homePath'
+import ConfirmProvider from './components/ConfirmProvider'
+import ErrorBoundary from './components/ErrorBoundary'
+import Layout from './components/Layout'
+import Notice from './components/Notice'
 import Spinner from './components/Spinner'
-import Login from './pages/Login'
-import Register from './pages/Register'
-import ForgotPassword from './pages/ForgotPassword'
-import Dashboard from './pages/Dashboard'
-import Menu from './pages/Menu'
-import Orders from './pages/Orders'
-import Cashier from './pages/Cashier'
-import Inventory from './pages/Inventory'
-import Suppliers from './pages/Suppliers'
-import Kitchen from './pages/Kitchen'
-import Payroll from './pages/Payroll'
-import Financials from './pages/Financials'
-import Recipes from './pages/Recipes'
-import SOP from './pages/SOP'
-import Users from './pages/Users'
-import Roles from './pages/Roles'
-import Home from './pages/Home'
-import AboutAdmin from './pages/AboutAdmin'
+import Toaster from './components/Toaster'
 
-const queryClient = new QueryClient({
-  defaultOptions: { queries: { retry: 1, staleTime: 30_000 } },
-})
+const AboutAdmin = lazy(() => import('./pages/AboutAdmin'))
+const Cashier = lazy(() => import('./pages/Cashier'))
+const Dashboard = lazy(() => import('./pages/Dashboard'))
+const Financials = lazy(() => import('./pages/Financials'))
+const ForgotPassword = lazy(() => import('./pages/ForgotPassword'))
+const Home = lazy(() => import('./pages/Home'))
+const Inventory = lazy(() => import('./pages/Inventory'))
+const Kitchen = lazy(() => import('./pages/Kitchen'))
+const Login = lazy(() => import('./pages/Login'))
+const Menu = lazy(() => import('./pages/Menu'))
+const Orders = lazy(() => import('./pages/Orders'))
+const Payroll = lazy(() => import('./pages/Payroll'))
+const Recipes = lazy(() => import('./pages/Recipes'))
+const Register = lazy(() => import('./pages/Register'))
+const Roles = lazy(() => import('./pages/Roles'))
+const SOP = lazy(() => import('./pages/SOP'))
+const Suppliers = lazy(() => import('./pages/Suppliers'))
+const Users = lazy(() => import('./pages/Users'))
 
-function ProtectedRoute({ children, permission, anyOf }) {
+/** Staff pages: [path, page, permissions (any one is enough)]. */
+const STAFF_PAGES = [
+  ['/menu', Menu, ['menu.view']],
+  ['/orders', Orders, ['orders.view', 'tables.view']],
+  ['/cashier', Cashier, ['cashier.view']],
+  ['/inventory', Inventory, ['inventory.view']],
+  ['/suppliers', Suppliers, ['inventory.view']],
+  ['/kitchen', Kitchen, ['orders.start']],
+  ['/recipes', Recipes, ['recipe.view']],
+  ['/payroll', Payroll, ['payroll.hours_submit']],
+  ['/financials', Financials, ['financials.view']],
+  ['/sop', SOP, ['sop.view']],
+  ['/users', Users, ['users.manage']],
+  ['/roles', Roles, ['roles.manage']],
+]
+
+const FullPageSpinner = () => (
+  <div className="flex h-screen items-center justify-center"><Spinner /></div>
+)
+
+/** Sidebar and top bar stay mounted while pages load or change. */
+function StaffArea() {
   const { user, loading } = useAuth()
-
-  if (loading) return (
-    <div className="flex h-screen items-center justify-center">
-      <Spinner />
-    </div>
+  if (loading) return <FullPageSpinner />
+  if (!user) return <Navigate to="/login" replace />
+  return (
+    <Layout>
+      <ErrorBoundary>
+        <Suspense fallback={<Spinner />}><Outlet /></Suspense>
+      </ErrorBoundary>
+    </Layout>
   )
-
-  if (!user) return <Navigate to="/login" replace />
-
-  const perms = user.permissions ?? []
-  const allowed = anyOf?.length
-    ? anyOf.some((p) => perms.includes(p))
-    : !permission || perms.includes(permission)
-
-  if (!allowed) {
-    const fallback = perms.includes('dashboard.view') ? '/'
-      : perms.includes('orders.view') || perms.includes('tables.view') ? '/orders'
-      : '/sop'
-    return <Navigate to={fallback} replace />
-  }
-
-  return children
 }
 
-/** Logged-out users see the public landing; logged-in users keep the previous default landing rules. */
-function HomeRoute() {
+function Guard({ anyOf, superadmin, children }) {
+  const { user, can, isSuperadmin } = useAuth()
+  const { t } = useT()
+  const { pathname } = useLocation()
+  const home = homePath(user)
+  if (superadmin ? isSuperadmin : can(...anyOf)) return children
+  // A role without any permission has nowhere to go; redirecting would loop forever.
+  if (pathname === home) return <Notice tone="warning">{t('errors.no_pages')}</Notice>
+  return <Navigate to={home} replace />
+}
+
+/** Guests see the public landing page at "/"; staff get the dashboard or their first allowed page. */
+function Root() {
   const { user, loading } = useAuth()
-
-  if (loading) {
-    return (
-      <div className="flex h-screen items-center justify-center">
-        <Spinner />
-      </div>
-    )
-  }
-
+  if (loading) return <FullPageSpinner />
   if (!user) return <Home />
-
-  const perms = user.permissions ?? []
-  if (perms.includes('dashboard.view')) return <Dashboard />
-  if (perms.includes('orders.view')) return <Navigate to="/orders" replace />
-  return <Navigate to="/sop" replace />
-}
-
-function AboutAdminRoute() {
-  const { user, loading } = useAuth()
-
-  if (loading) {
-    return (
-      <div className="flex h-screen items-center justify-center">
-        <Spinner />
-      </div>
-    )
-  }
-
-  if (!user) return <Navigate to="/login" replace />
-  if (user.role !== 'superadmin') return <Navigate to="/" replace />
-  return <AboutAdmin />
+  return <StaffArea />
 }
 
 export default function App() {
@@ -94,95 +90,36 @@ export default function App() {
       <QueryClientProvider client={queryClient}>
         <BrowserRouter>
           <AuthProvider>
-            <Routes>
-              <Route path="/login" element={<Login />} />
-              <Route path="/register" element={<Register />} />
-              <Route path="/forgot-password" element={<ForgotPassword />} />
+            <ConfirmProvider>
+              <ErrorBoundary>
+                <Suspense fallback={<FullPageSpinner />}>
+                  <Routes>
+                    <Route path="/login" element={<Login />} />
+                    <Route path="/register" element={<Register />} />
+                    <Route path="/forgot-password" element={<ForgotPassword />} />
 
-              <Route path="/" element={<HomeRoute />} />
+                    <Route path="/" element={<Root />}>
+                      <Route index element={<Guard anyOf={['dashboard.view']}><Dashboard /></Guard>} />
+                    </Route>
 
-              <Route path="/about" element={<AboutAdminRoute />} />
+                    <Route element={<StaffArea />}>
+                      {STAFF_PAGES.map(([path, Page, anyOf]) => (
+                        <Route key={path} path={path} element={<Guard anyOf={anyOf}><Page /></Guard>} />
+                      ))}
+                      <Route path="/about" element={<Guard superadmin><AboutAdmin /></Guard>} />
+                    </Route>
 
-              <Route path="/menu" element={
-                <ProtectedRoute permission="menu.view">
-                  <Menu />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/orders" element={
-                <ProtectedRoute anyOf={['orders.view', 'tables.view']}>
-                  <Orders />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/tables" element={<Navigate to="/orders?mode=dine_in" replace />} />
-
-              <Route path="/cashier" element={
-                <ProtectedRoute permission="cashier.view">
-                  <Cashier />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/inventory" element={
-                <ProtectedRoute permission="inventory.view">
-                  <Inventory />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/suppliers" element={
-                <ProtectedRoute permission="inventory.view">
-                  <Suppliers />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/kitchen" element={
-                <ProtectedRoute permission="orders.start">
-                  <Kitchen />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/recipes" element={
-                <ProtectedRoute permission="recipe.view">
-                  <Recipes />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/payroll" element={
-                <ProtectedRoute permission="payroll.hours_submit">
-                  <Payroll />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/financials" element={
-                <ProtectedRoute permission="financials.view">
-                  <Financials />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/sop" element={
-                <ProtectedRoute permission="sop.view">
-                  <SOP />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/sop/editor" element={<Navigate to="/sop?tab=editor" replace />} />
-
-              <Route path="/users" element={
-                <ProtectedRoute permission="users.manage">
-                  <Users />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/roles" element={
-                <ProtectedRoute permission="roles.manage">
-                  <Roles />
-                </ProtectedRoute>
-              } />
-
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
+                    {/* Old bookmarks */}
+                    <Route path="/tables" element={<Navigate to="/orders?mode=dine_in" replace />} />
+                    <Route path="/sop/editor" element={<Navigate to="/sop?tab=editor" replace />} />
+                    <Route path="*" element={<Navigate to="/" replace />} />
+                  </Routes>
+                </Suspense>
+              </ErrorBoundary>
+            </ConfirmProvider>
           </AuthProvider>
         </BrowserRouter>
+        <Toaster />
       </QueryClientProvider>
     </I18nProvider>
   )

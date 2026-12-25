@@ -1,12 +1,20 @@
 import uuid
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.exceptions import AppException
 from app.core.permissions import Permission
-from app.core.security import get_current_user, require_permission, require_roles
+from app.core.rate_limit import FailureLimiter, login_limiter, reset_limiter
+from app.core.security import (
+    clear_session_cookie,
+    get_current_user,
+    require_permission,
+    require_roles,
+    set_session_cookie,
+)
 from app.modules.auth.schemas import (
     PasswordResetRequest,
     RegistrationRead,
@@ -26,6 +34,23 @@ router = APIRouter(prefix="/auth", tags=["Auth"])
 _users_manage = Depends(require_permission(Permission.USERS_MANAGE))
 
 
+async def _throttled(limiter: FailureLimiter, request: Request, email: str, attempt):
+    """Await `attempt`, counting failures per account and client address."""
+    key = f"{email.strip().lower()}|{request.client.host if request.client else ''}"
+    try:
+        limiter.check(key)
+    except AppException:
+        attempt.close()
+        raise
+    try:
+        result = await attempt
+    except AppException:
+        limiter.record_failure(key)
+        raise
+    limiter.clear(key)
+    return result
+
+
 @router.post("/register", response_model=UserRead, status_code=status.HTTP_201_CREATED)
 async def register(
     payload: UserCreate,
@@ -39,12 +64,21 @@ async def register(
 
 @router.post("/token", response_model=Token)
 async def login(
+    request: Request,
+    response: Response,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: AsyncSession = Depends(get_db),
 ) -> Token:
-    """OAuth2 password flow — returns a Bearer JWT."""
-    service = AuthService(db)
-    return await service.login(email=form_data.username, password=form_data.password)
+    """OAuth2 password flow — sets the session cookie and returns the same JWT for API clients."""
+    attempt = AuthService(db).login(email=form_data.username, password=form_data.password)
+    token = await _throttled(login_limiter, request, form_data.username, attempt)
+    set_session_cookie(request, response, token.access_token)
+    return token
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+async def logout(response: Response) -> None:
+    clear_session_cookie(response)
 
 
 @router.get("/me", response_model=UserRead)
@@ -176,9 +210,10 @@ async def update_user_price_tier(
 async def generate_reset_token(
     user_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
+    current_user=Depends(get_current_user),
 ) -> ResetTokenRead:
     """Admin: generate a one-time 8-char reset code for the user (30 min TTL)."""
-    token = await AuthService(db).generate_reset_token(user_id)
+    token = await AuthService(db).generate_reset_token(user_id, current_user)
     return ResetTokenRead(token=token, expires_in_minutes=30)
 
 
@@ -187,12 +222,14 @@ async def generate_reset_token(
     status_code=status.HTTP_204_NO_CONTENT,
 )
 async def reset_password(
+    request: Request,
     payload: PasswordResetRequest,
     db: AsyncSession = Depends(get_db),
 ) -> None:
     """Public: reset password using email + one-time reset code."""
-    await AuthService(db).reset_password(
+    attempt = AuthService(db).reset_password(
         email=payload.email,
         token=payload.token,
         new_password=payload.new_password,
     )
+    await _throttled(reset_limiter, request, payload.email, attempt)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import calendar
 import uuid
 from collections import defaultdict
 from datetime import date
@@ -9,8 +10,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppException
+from app.core.shop_time import local_day, within_days
+from app.modules.cashier.revenue import revenue_by_day
 from app.modules.financials.models import CostTemplate, MonthlyCostEntry
-from app.modules.inventory.reporting import procurement_entry_filter
 from app.modules.financials.schemas import (
     CostTemplateCreate,
     CostTemplateRead,
@@ -23,7 +25,7 @@ from app.modules.financials.schemas import (
     YearlyPnLSummary,
 )
 from app.modules.inventory.models import StockEntry
-from app.modules.orders.models import Order, OrderStatus
+from app.modules.inventory.reporting import procurement_entry_filter
 from app.modules.payroll.models import PayrollRecord, PayrollStatus
 
 
@@ -156,56 +158,32 @@ class FinancialsService:
 
     # ── P&L summary (monthly) ─────────────────────────────────────────────────
 
+    async def _procurement_by_day(self, date_from: date, date_to: date) -> dict[date, Decimal]:
+        """What was spent on stock per shop-local day (order reservations excluded)."""
+        day = local_day(StockEntry.created_at)
+        result = await self._db.execute(
+            select(day.label("day"), func.sum(StockEntry.total_cost).label("total"))
+            .where(
+                StockEntry.total_cost.isnot(None),
+                procurement_entry_filter(),
+                *within_days(StockEntry.created_at, date_from, date_to),
+            )
+            .group_by(day)
+        )
+        return {row.day: Decimal(str(row.total or 0)) for row in result}
+
     async def get_pnl(self, year: int, month: int) -> PnLSummary:
-        import calendar
-
-        date_from = date(year, month, 1)
-        date_to = date(year, month, calendar.monthrange(year, month)[1])
         num_days = calendar.monthrange(year, month)[1]
+        date_from = date(year, month, 1)
+        date_to = date(year, month, num_days)
 
-        # Revenue + daily revenue
-        orders_result = await self._db.execute(
-            select(Order).where(
-                Order.status == OrderStatus.COMPLETED,
-                func.date(Order.created_at) >= date_from,
-                func.date(Order.created_at) <= date_to,
-            )
-        )
-        orders = orders_result.scalars().all()
-        revenue = Decimal("0")
-        daily_revenue: dict[int, Decimal] = defaultdict(Decimal)
-        for order in orders:
-            day = order.created_at.day
-            for line in order.details:
-                amt = Decimal(str(line.get("subtotal", 0)))
-                revenue += amt
-                daily_revenue[day] += amt
+        revenue_days = await revenue_by_day(self._db, date_from, date_to)
+        daily_revenue = {day.day: amount for day, amount in revenue_days.items()}
+        revenue = sum(revenue_days.values(), start=Decimal("0"))
 
-        # Inventory cost (total + daily by created_at day)
-        inv_total_result = await self._db.execute(
-            select(func.sum(StockEntry.total_cost)).where(
-                StockEntry.total_cost.isnot(None),
-                procurement_entry_filter(),
-                func.date(StockEntry.created_at) >= date_from,
-                func.date(StockEntry.created_at) <= date_to,
-            )
-        )
-        inventory_cost = Decimal(str(inv_total_result.scalar() or 0))
-
-        inv_daily_result = await self._db.execute(
-            select(
-                func.extract("day", StockEntry.created_at).label("day"),
-                func.sum(StockEntry.total_cost).label("total"),
-            ).where(
-                StockEntry.total_cost.isnot(None),
-                procurement_entry_filter(),
-                func.date(StockEntry.created_at) >= date_from,
-                func.date(StockEntry.created_at) <= date_to,
-            ).group_by(func.extract("day", StockEntry.created_at))
-        )
-        daily_inv: dict[int, Decimal] = {
-            int(row.day): Decimal(str(row.total or 0)) for row in inv_daily_result
-        }
+        inventory_days = await self._procurement_by_day(date_from, date_to)
+        daily_inv = {day.day: amount for day, amount in inventory_days.items()}
+        inventory_cost = sum(inventory_days.values(), start=Decimal("0"))
 
         # Payroll cost — PAID only
         payroll_result = await self._db.execute(
@@ -275,35 +253,13 @@ class FinancialsService:
         date_from = date(year, 1, 1)
         date_to = date(year, 12, 31)
 
-        # Revenue by month
-        orders_result = await self._db.execute(
-            select(Order).where(
-                Order.status == OrderStatus.COMPLETED,
-                func.date(Order.created_at) >= date_from,
-                func.date(Order.created_at) <= date_to,
-            )
-        )
         monthly_revenue: dict[int, Decimal] = defaultdict(Decimal)
-        for order in orders_result.scalars().all():
-            m = order.created_at.month
-            for line in order.details:
-                monthly_revenue[m] += Decimal(str(line.get("subtotal", 0)))
+        for day, amount in (await revenue_by_day(self._db, date_from, date_to)).items():
+            monthly_revenue[day.month] += amount
 
-        # Inventory cost by month
-        inv_result = await self._db.execute(
-            select(
-                func.extract("month", StockEntry.created_at).label("month"),
-                func.sum(StockEntry.total_cost).label("total"),
-            ).where(
-                StockEntry.total_cost.isnot(None),
-                procurement_entry_filter(),
-                func.date(StockEntry.created_at) >= date_from,
-                func.date(StockEntry.created_at) <= date_to,
-            ).group_by(func.extract("month", StockEntry.created_at))
-        )
-        monthly_inv: dict[int, Decimal] = {
-            int(row.month): Decimal(str(row.total or 0)) for row in inv_result
-        }
+        monthly_inv: dict[int, Decimal] = defaultdict(Decimal)
+        for day, amount in (await self._procurement_by_day(date_from, date_to)).items():
+            monthly_inv[day.month] += amount
 
         # Payroll cost by month
         payroll_result = await self._db.execute(

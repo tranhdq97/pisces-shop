@@ -2,7 +2,9 @@ import uuid
 
 import pytest
 
+from app.core.exceptions import AppException
 from app.modules.inventory.models import StockEntry, StockItem
+from app.modules.inventory.reporting import SYSTEM_STOCK_ACTOR
 from app.modules.inventory.service import InventoryService
 
 
@@ -71,29 +73,21 @@ async def test_delete_stock_entry_blocked_if_negative_stock(client, manager_toke
 
 
 @pytest.mark.asyncio
-async def test_delete_stock_entry_allows_system_entry_and_rolls_back(db_session):
-    item = StockItem(name="SystemEntryItem", unit="kg", current_quantity=1)
+async def test_movements_made_by_orders_cannot_be_deleted(db_session):
+    """Deleting one would free stock the order still holds, and cancelling would return it a second time."""
+    item = StockItem(name="SystemEntryItem", unit="kg", current_quantity=4)
     db_session.add(item)
     await db_session.flush()
-
-    entry = StockEntry(
-        stock_item_id=item.id,
-        quantity=1,
-        unit_price=None,
-        total_cost=None,
-        note="system",
-        created_by="system",
-        supplier_id=None,
-    )
+    entry = StockEntry(stock_item_id=item.id, quantity=-1, note="Order reserve #abc12345", created_by=SYSTEM_STOCK_ACTOR)
     db_session.add(entry)
     await db_session.flush()
 
     svc = InventoryService(db_session)
-    await svc.delete_entry(entry.id)
-    await db_session.flush()
+    with pytest.raises(AppException) as error:
+        await svc.delete_entry(entry.id)
 
-    item2 = await svc.get_item(item.id)
-    assert float(item2.current_quantity) == 0.0
+    assert error.value.code == "stock_entry_from_order"
+    assert float((await svc.get_item(item.id)).current_quantity) == 4
 
 
 @pytest.mark.asyncio

@@ -1,10 +1,11 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppException
+from app.core.patch import changed_fields
 from app.modules.menu.models import Category, MenuItem
 from app.modules.menu.schemas import CategoryCreate, CategoryUpdate, MenuItemCreate, MenuItemUpdate
 
@@ -67,7 +68,7 @@ class MenuService:
             if existing.scalar_one_or_none():
                 raise AppException(status_code=409, detail="Category name already exists.", code="category_name_exists")
 
-        for field, value in payload.model_dump(exclude_none=True).items():
+        for field, value in changed_fields(payload).items():
             setattr(category, field, value)
         await self._db.flush()
         await self._db.refresh(category)
@@ -116,10 +117,10 @@ class MenuService:
 
     async def update_item(self, item_id: uuid.UUID, payload: MenuItemUpdate) -> MenuItem:
         item = await self.get_item(item_id)
-        changes = payload.model_dump(exclude_none=True)
-        if "wholesale_price" in payload.model_fields_set:
-            changes["wholesale_price"] = payload.wholesale_price
-        for field, value in changes.items():
+        if payload.category_id is not None:
+            await self._assert_category_exists(payload.category_id)
+        clearable = {"description", "wholesale_price", "prep_complexity", "prep_minutes"}
+        for field, value in changed_fields(payload, nullable=clearable).items():
             setattr(item, field, value)
         await self._db.flush()
         await self._db.refresh(item)
@@ -151,7 +152,7 @@ class MenuService:
         item = await self.get_item(item_id)
         item.image_data = data
         item.image_mime = mime
-        item.image_updated_at = datetime.now(timezone.utc)
+        item.image_updated_at = datetime.now(UTC)
         await self._db.flush()
         await self._db.refresh(item)
         return item

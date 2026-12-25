@@ -18,11 +18,10 @@ if str(_root) not in sys.path:
     sys.path.insert(0, str(_root))
 
 # Register users table — Base audit columns on SOPCategory FK → users.id.
-import app.modules.auth.models  # noqa: F401
-
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+import app.modules.auth.models  # noqa: F401
 from app.core.config import settings
 from app.modules.sop.seed_optional_sets import OPTIONAL_SOP_SETS
 from app.modules.sop.service import SOPService

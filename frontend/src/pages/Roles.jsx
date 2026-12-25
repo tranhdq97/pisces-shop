@@ -1,294 +1,134 @@
 import { useState } from 'react'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Plus, Trash2, ShieldCheck, ChevronDown, ChevronRight } from 'lucide-react'
-import Layout from '../components/Layout'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Plus, ShieldCheck, Trash2 } from 'lucide-react'
+import { assignPermissions, createRole, deleteRole, getAvailablePermissions, getRoles } from '../api/roles'
 import Button from '../components/Button'
+import CollapsibleSection from '../components/CollapsibleSection'
+import FormModal from '../components/FormModal'
+import IconButton from '../components/IconButton'
 import Input from '../components/Input'
-import Modal from '../components/Modal'
+import Notice from '../components/Notice'
 import Spinner from '../components/Spinner'
-import Badge from '../components/Badge'
-import { getRoles, getAvailablePermissions, createRole, assignPermissions, deleteRole } from '../api/roles'
+import PermissionEditor from '../features/roles/PermissionEditor'
+import { samePermissions } from '../features/roles/permissions'
+import { useConfirm } from '../hooks/useConfirm'
+import { usePageTitle } from '../hooks/usePageTitle'
 import { useT } from '../i18n'
-import { apiErr } from '../api/apiErr'
+import { noToast } from '../lib/noToast'
+import { toast } from '../lib/toast'
 
-// Display order + grouping. Payment is its own group so it can be granted
-// independently of order editing; unknown permissions land in "other".
-const PERM_GROUPS = [
-  ['orders',     ['orders.view', 'orders.edit', 'orders.start']],
-  ['payment',    ['tables.pay', 'cashier.view', 'cashier.manage']],
-  ['tables',     ['tables.view', 'tables.edit', 'tables.clear']],
-  ['menu',       ['menu.view', 'menu.edit']],
-  ['recipe',     ['recipe.view', 'recipe.edit']],
-  ['inventory',  ['inventory.view', 'inventory.edit']],
-  ['sop',        ['sop.view', 'sop.edit', 'sop.violation_review']],
-  ['payroll',    ['payroll.hours_submit', 'payroll.hours_approve', 'payroll.view', 'payroll.edit']],
-  ['financials', ['financials.view', 'financials.edit']],
-  ['dashboard',  ['dashboard.view']],
-  ['users',      ['users.manage']],
-  ['roles',      ['roles.manage']],
-]
+const KEY = ['roles']
 
-function groupPerms(perms) {
-  const available = new Set(perms)
-  const placed = new Set()
-  const groups = []
-  for (const [key, keys] of PERM_GROUPS) {
-    const present = keys.filter((p) => available.has(p))
-    present.forEach((p) => placed.add(p))
-    if (present.length) groups.push([key, present])
-  }
-  const rest = perms.filter((p) => !placed.has(p))
-  if (rest.length) groups.push(['other', rest])
-  return groups
-}
-
-/** Translated label, falling back to the raw permission code when no translation exists. */
-function permLabel(t, p) {
-  const key = `perm.${p.replace('.', '_')}`
-  const label = t(key)
-  return label === key ? p : label
-}
-
-// ── Permission checkbox group ─────────────────────────────────────────────────
-function PermissionEditor({ allPerms, selected, onChange, readonly }) {
-  const { t } = useT()
-  const groups = groupPerms(allPerms)
-  return (
-    <div className="space-y-4">
-      {groups.map(([ns, perms]) => (
-        <div key={ns}>
-          <p className="text-xs font-semibold uppercase tracking-wide text-muted mb-1.5">
-            {t(`perm.group_${ns}`)}
-          </p>
-          {ns === 'payment' && (
-            <p className="text-xs text-slate-500 mb-2">{t('perm.group_payment_hint')}</p>
-          )}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-            {perms.map((p) => (
-              <label key={p} className={`flex items-center gap-2.5 px-3 py-2 rounded-lg border cursor-pointer transition-colors ${
-                selected.includes(p)
-                  ? 'bg-brand-50 border-brand-200'
-                  : 'bg-white border-border hover:bg-slate-50'
-              } ${readonly ? 'opacity-60 cursor-default' : ''}`}>
-                <input
-                  type="checkbox"
-                  checked={selected.includes(p)}
-                  disabled={readonly}
-                  onChange={() => {
-                    if (readonly) return
-                    onChange(
-                      selected.includes(p)
-                        ? selected.filter((x) => x !== p)
-                        : [...selected, p]
-                    )
-                  }}
-                  className="w-4 h-4 shrink-0 accent-brand-500"
-                />
-                <span className="text-sm text-slate-700">{permLabel(t, p)}</span>
-              </label>
-            ))}
-          </div>
-        </div>
-      ))}
-    </div>
-  )
-}
-
-// ── Role card ─────────────────────────────────────────────────────────────────
-function RoleCard({ role, allPerms, onRefresh }) {
-  const { t } = useT()
-  const [expanded, setExpanded] = useState(false)
-  const [localPerms, setLocalPerms] = useState(role.permissions)
-  const [dirty, setDirty] = useState(false)
-  const [confirmDelete, setConfirmDelete] = useState(false)
-
-  const saveMutation = useMutation({
-    mutationFn: () => assignPermissions(role.name, localPerms),
-    onSuccess: () => { onRefresh(); setDirty(false) },
-  })
-
-  const deleteMutation = useMutation({
-    mutationFn: () => deleteRole(role.name),
-    onSuccess: () => { onRefresh(); setConfirmDelete(false) },
-  })
-
-  const handlePermsChange = (newPerms) => {
-    setLocalPerms(newPerms)
-    setDirty(true)
-  }
-
-  return (
-    <div className="bg-card rounded-xl border border-border overflow-hidden">
-      {/* Header */}
-      <div className="flex items-center justify-between px-4 py-3">
-        <button
-          onClick={() => setExpanded((e) => !e)}
-          className="flex items-center gap-3 flex-1 text-left"
-        >
-          {expanded ? <ChevronDown size={16} className="text-muted" /> : <ChevronRight size={16} className="text-muted" />}
-          <span className="font-semibold text-slate-800 capitalize">{role.name}</span>
-          {role.is_system && (
-            <span className="text-xs bg-slate-100 text-slate-500 px-2 py-0.5 rounded-full">{t('roles.system')}</span>
-          )}
-          <span className="text-xs text-muted ml-2">{t('roles.perm_count', { n: role.permissions.length })}</span>
-        </button>
-        {!role.is_system && (
-          <button
-            onClick={() => setConfirmDelete(true)}
-            className="p-1.5 rounded-lg hover:bg-red-50 text-slate-400 hover:text-red-500 transition-colors"
-          >
-            <Trash2 size={14} />
-          </button>
-        )}
-      </div>
-
-      {/* Permission editor */}
-      {expanded && (
-        <div className="border-t border-border px-4 py-4 space-y-4">
-          <PermissionEditor
-            allPerms={allPerms}
-            selected={localPerms}
-            onChange={handlePermsChange}
-            readonly={role.is_system && role.name === 'superadmin'}
-          />
-          {dirty && (
-            <div className="flex justify-end gap-2 pt-2 border-t border-border">
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => { setLocalPerms(role.permissions); setDirty(false) }}
-              >
-                {t('roles.discard')}
-              </Button>
-              <Button
-                size="sm"
-                onClick={() => saveMutation.mutate()}
-                disabled={saveMutation.isPending}
-              >
-                {saveMutation.isPending ? t('common.saving') : t('roles.save_perms')}
-              </Button>
-            </div>
-          )}
-          {saveMutation.isError && (
-            <p className="text-sm text-red-600">{apiErr(saveMutation.error, t)}</p>
-          )}
-        </div>
-      )}
-
-      {/* Delete confirm */}
-      {confirmDelete && (
-        <div className="border-t border-border px-4 py-3 bg-red-50 flex items-center justify-between gap-3">
-          <p className="text-sm text-red-700">{t('roles.delete_confirm', { name: role.name })}</p>
-          <div className="flex gap-2 shrink-0">
-            <Button variant="secondary" size="sm" onClick={() => setConfirmDelete(false)}>{t('common.cancel')}</Button>
-            <Button
-              variant="danger"
-              size="sm"
-              onClick={() => deleteMutation.mutate()}
-              disabled={deleteMutation.isPending}
-            >
-              {deleteMutation.isPending ? t('roles.deleting') : t('common.delete')}
-            </Button>
-          </div>
-        </div>
-      )}
-    </div>
-  )
-}
-
-// ── Page ──────────────────────────────────────────────────────────────────────
-export default function Roles() {
+function RoleCard({ role, available }) {
   const { t } = useT()
   const qc = useQueryClient()
-  const [addOpen, setAddOpen] = useState(false)
-  const [newName, setNewName] = useState('')
-  const [newDesc, setNewDesc] = useState('')
-  const [newPerms, setNewPerms] = useState([])
-  const [formErr, setFormErr] = useState('')
+  const confirm = useConfirm()
+  const [draft, setDraft] = useState(null) // null = nothing changed
+  const selected = draft ?? role.permissions
+  const dirty = draft != null && !samePermissions(draft, role.permissions)
+  const refresh = () => qc.invalidateQueries({ queryKey: KEY })
 
-  const { data: roles = [], isLoading: rolesLoading } = useQuery({
-    queryKey: ['roles'],
-    queryFn: getRoles,
+  const saveMut = useMutation({
+    mutationFn: () => assignPermissions(role.name, selected),
+    onSuccess: async () => {
+      await refresh()
+      setDraft(null)
+      toast.success(t('common.saved'))
+    },
   })
+  const deleteMut = useMutation({ mutationFn: () => deleteRole(role.name), onSuccess: refresh })
+  const remove = async () => {
+    if (await confirm({ message: t('roles.delete_confirm', { name: role.name }), danger: true })) deleteMut.mutate()
+  }
 
-  const { data: allPerms = [] } = useQuery({
-    queryKey: ['available-permissions'],
-    queryFn: getAvailablePermissions,
-  })
+  return (
+    <CollapsibleSection
+      defaultOpen={false}
+      title={(
+        <>
+          {role.name}{' '}
+          <span className="font-normal text-muted">
+            {t('roles.perm_count', { n: role.permissions.length })}{role.is_system && ` · ${t('roles.system')}`}
+          </span>
+        </>
+      )}
+      action={!role.is_system && (
+        <IconButton icon={Trash2} tone="danger" label={`${t('common.delete')} ${role.name}`} onClick={remove} disabled={deleteMut.isPending} />
+      )}
+    >
+      <PermissionEditor available={available} selected={selected} onChange={setDraft} />
+      {dirty && (
+        <div className="flex justify-end gap-2 border-t border-border pt-3">
+          <Button variant="secondary" onClick={() => setDraft(null)}>{t('roles.discard')}</Button>
+          <Button onClick={() => saveMut.mutate()} disabled={saveMut.isPending}>
+            {t(saveMut.isPending ? 'common.saving' : 'roles.save_perms')}
+          </Button>
+        </div>
+      )}
+    </CollapsibleSection>
+  )
+}
 
-  const refresh = () => qc.invalidateQueries({ queryKey: ['roles'] })
+function NewRoleModal({ available, onClose }) {
+  const { t } = useT()
+  const qc = useQueryClient()
+  const [name, setName] = useState('')
+  const [description, setDescription] = useState('')
+  const [permissions, setPermissions] = useState([])
 
-  const createMutation = useMutation({
+  const createMut = useMutation({
     mutationFn: async () => {
-      const role = await createRole({ name: newName, description: newDesc || undefined })
-      if (newPerms.length > 0) await assignPermissions(newName, newPerms)
-      return role
+      const role = await createRole({ name, description: description.trim() || undefined })
+      try {
+        if (permissions.length > 0) await assignPermissions(role.name, permissions)
+      } catch (error) {
+        // Creating again would fail with "already exists", so remove the empty role first.
+        await deleteRole(role.name).catch(() => {})
+        throw error
+      }
     },
-    onSuccess: () => {
-      refresh()
-      setAddOpen(false)
-      setNewName(''); setNewDesc(''); setNewPerms([]); setFormErr('')
-    },
-    onError: (e) => setFormErr(apiErr(e, t)),
+    onSuccess: onClose,
+    onError: noToast,
+    onSettled: () => qc.invalidateQueries({ queryKey: KEY }),
   })
 
   return (
-    <Layout title={t('nav.roles')}>
-      {/* Header */}
-      <div className="flex items-center justify-between mb-6">
-        <p className="text-sm text-muted flex items-center gap-2">
-          <ShieldCheck size={16} />
-          {t('roles.count', { n: roles.length })}
-        </p>
-        <Button size="sm" onClick={() => { setFormErr(''); setAddOpen(true) }}>
-          <Plus size={16} /> {t('roles.new_btn')}
-        </Button>
+    <FormModal
+      title={t('roles.new_modal')} maxWidth="max-w-2xl" submitLabel={t('roles.create_btn')}
+      onClose={onClose} onSubmit={createMut.mutate} mutation={createMut}
+    >
+      <Input
+        label={t('roles.name_label')} placeholder="cashier" required autoFocus
+        minLength={2} maxLength={50} pattern="[a-z][a-z0-9_]*" title={t('roles.name_label')}
+        value={name} onChange={(e) => setName(e.target.value.toLowerCase())}
+      />
+      <Input label={t('roles.desc_label')} value={description} onChange={(e) => setDescription(e.target.value)} />
+      <PermissionEditor available={available} selected={permissions} onChange={setPermissions} />
+    </FormModal>
+  )
+}
+
+export default function Roles() {
+  const { t } = useT()
+  usePageTitle(t('nav.roles'))
+  const [adding, setAdding] = useState(false)
+  const { data: roles = [], isLoading } = useQuery({ queryKey: KEY, queryFn: getRoles })
+  const { data: available = [] } = useQuery({
+    queryKey: ['available-permissions'], queryFn: getAvailablePermissions, staleTime: Infinity,
+  })
+
+  if (isLoading) return <Spinner />
+  // Superadmin always holds every permission, so there is nothing to edit.
+  const editable = roles.filter((r) => r.name !== 'superadmin')
+  return (
+    <div className="mx-auto max-w-4xl space-y-4">
+      <div className="flex items-center justify-between">
+        <p className="flex items-center gap-2 text-sm text-muted"><ShieldCheck size={16} /> {t('roles.count', { n: editable.length })}</p>
+        <Button onClick={() => setAdding(true)}><Plus size={16} /> {t('roles.new_btn')}</Button>
       </div>
-
-      {rolesLoading ? <Spinner /> : (
-        <div className="space-y-3">
-          {roles.filter((r) => r.name !== 'superadmin').map((role) => (
-            <RoleCard
-              key={role.id}
-              role={role}
-              allPerms={allPerms}
-              onRefresh={refresh}
-            />
-          ))}
-        </div>
-      )}
-
-      {/* New Role modal */}
-      <Modal open={addOpen} onClose={() => setAddOpen(false)} title={t('roles.new_modal')}>
-        <form
-          onSubmit={(e) => { e.preventDefault(); createMutation.mutate() }}
-          className="space-y-4"
-        >
-          <Input
-            label={t('roles.name_label')}
-            placeholder="cashier"
-            value={newName}
-            onChange={(e) => setNewName(e.target.value.toLowerCase())}
-            required
-            autoFocus
-          />
-          <Input
-            label={t('roles.desc_label')}
-            value={newDesc}
-            onChange={(e) => setNewDesc(e.target.value)}
-          />
-          <div>
-            <p className="text-sm font-medium text-slate-700 mb-2">{t('roles.perms_label')}</p>
-            <PermissionEditor allPerms={allPerms} selected={newPerms} onChange={setNewPerms} />
-          </div>
-          {formErr && <p className="text-sm text-red-500">{formErr}</p>}
-          <div className="flex justify-end pt-2">
-            <Button type="submit" disabled={createMutation.isPending}>
-              {createMutation.isPending ? t('roles.creating') : t('roles.create_btn')}
-            </Button>
-          </div>
-        </form>
-      </Modal>
-    </Layout>
+      <Notice>{t('roles.superadmin_note')}</Notice>
+      {editable.map((role) => <RoleCard key={role.id} role={role} available={available} />)}
+      {adding && <NewRoleModal available={available} onClose={() => setAdding(false)} />}
+    </div>
   )
 }

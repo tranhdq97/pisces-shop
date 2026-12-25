@@ -1,9 +1,9 @@
 """Menu item thumbnails, wholesale price tiers, and locked unit_cost on order lines."""
 import uuid
-from datetime import date
 from decimal import Decimal
 
 from app.core.enums import PriceTier
+from app.core.shop_time import shop_today
 from app.modules.dashboard.service import DashboardService
 from app.modules.inventory.models import StockItem
 from app.modules.inventory.schemas import StockEntryCreate
@@ -279,7 +279,7 @@ async def test_dashboard_top_item_cost(client, manager_token, db_session):
         r = await _takeaway(client, manager_token, item, qty=3, payment_method="cash")
         assert r.status_code == 201, r.text
 
-    today = date.today()
+    today = shop_today()
     summary = await DashboardService(db_session).get_summary(today, today)
     by_id = {t.item_id: t for t in summary.top_items}
     assert by_id[str(costed.id)].total_cost == Decimal("30.00")

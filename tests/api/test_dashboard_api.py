@@ -1,5 +1,4 @@
 """API integration tests for /dashboard endpoints."""
-from datetime import date
 
 
 async def test_summary_as_admin_returns_200(client, admin_token):

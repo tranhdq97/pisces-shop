@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import uuid
+from typing import TYPE_CHECKING
 
 from sqlalchemy import ForeignKey, Numeric, String, Text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.base_model import Base
+
+if TYPE_CHECKING:
+    from app.modules.suppliers.models import Supplier
 
 
 class StockItem(Base):
@@ -28,7 +32,7 @@ class StockItem(Base):
     entries: Mapped[list[StockEntry]] = relationship(
         "StockEntry", back_populates="stock_item", cascade="all, delete-orphan"
     )
-    supplier: Mapped["Supplier | None"] = relationship("Supplier", foreign_keys=[supplier_id], lazy="raise")  # type: ignore[name-defined]
+    supplier: Mapped[Supplier | None] = relationship("Supplier", foreign_keys=[supplier_id], lazy="raise")
 
 
 class StockEntry(Base):
@@ -53,4 +57,4 @@ class StockEntry(Base):
     )
 
     stock_item: Mapped[StockItem] = relationship("StockItem", back_populates="entries")
-    supplier: Mapped["Supplier | None"] = relationship("Supplier", foreign_keys=[supplier_id], lazy="raise")  # type: ignore[name-defined]
+    supplier: Mapped[Supplier | None] = relationship("Supplier", foreign_keys=[supplier_id], lazy="raise")

@@ -1,5 +1,4 @@
 import uuid
-from typing import Optional
 
 from pydantic import BaseModel, Field
 
@@ -58,9 +57,9 @@ class IngredientCostLine(BaseModel):
     stock_item_name: str
     stock_item_unit: str
     recipe_quantity: float           # quantity per 1 unit of menu item
-    last_unit_price: Optional[float]  # most recent intake price, None if no data
-    line_cost: Optional[float]        # last_unit_price * recipe_quantity
-    substitute_group: Optional[int] = None
+    last_unit_price: float | None  # most recent intake price, None if no data
+    line_cost: float | None        # last_unit_price * recipe_quantity
+    substitute_group: int | None = None
     priority: int = 0
     is_substitute: bool = False
 
@@ -70,5 +69,5 @@ class RecipeCostRead(BaseModel):
     menu_item_name: str
     selling_price: float
     ingredients: list[IngredientCostLine]
-    total_cost: Optional[float]      # None if any ingredient is missing price data
-    margin_pct: Optional[float]      # None if total_cost is None or selling_price == 0
+    total_cost: float | None      # None if any ingredient is missing price data
+    margin_pct: float | None      # None if total_cost is None or selling_price == 0

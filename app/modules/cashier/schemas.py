@@ -1,12 +1,11 @@
 import uuid
-from datetime import date, datetime
+from datetime import datetime
 from decimal import Decimal
-from enum import StrEnum
 from typing import Self
 
 from pydantic import BaseModel, Field, model_validator
 
-from app.modules.cashier.models import CashierShiftStatus, PaymentMethod
+from app.modules.cashier.models import CashierShiftStatus, PaymentKind, PaymentMethod
 
 
 class ShiftOpen(BaseModel):
@@ -20,6 +19,8 @@ class ShiftClose(BaseModel):
 
 class PaymentRead(BaseModel):
     id: uuid.UUID
+    kind: PaymentKind = PaymentKind.SALE
+    refund_of_id: uuid.UUID | None = None
     shift_id: uuid.UUID
     table_id: uuid.UUID | None
     table_name: str | None
@@ -45,6 +46,10 @@ class ShiftSummary(BaseModel):
     expected_cash: Decimal
     expected_transfer: Decimal
     payment_count: int
+    # Positive amounts handed back during the shift. Default 0 keeps older snapshots readable.
+    cash_refunded: Decimal = Decimal("0")
+    transfer_refunded: Decimal = Decimal("0")
+    refund_count: int = 0
 
 
 class CashierShiftRead(BaseModel):
@@ -114,6 +119,8 @@ class PaymentUpdate(PaymentMethodInput):
 class PayTableRequest(PaymentMethodInput):
     discount_type: str | None = None
     discount_value: Decimal | None = Field(default=None, ge=0)
+    # Total shown to the cashier; payment is refused when the bill has changed since.
+    expected_total: Decimal | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def validate_bill_discount(self) -> Self:

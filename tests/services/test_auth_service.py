@@ -8,7 +8,6 @@ from app.core.exceptions import AppException
 from app.modules.auth.schemas import UserCreate
 from app.modules.auth.service import AuthService
 
-
 # ---------------------------------------------------------------------------
 # register
 # ---------------------------------------------------------------------------
@@ -119,8 +118,9 @@ async def test_approve_nonexistent_user_raises_404(db_session):
 
 async def test_reject_user_deletes_the_record(db_session):
     from sqlalchemy import select
-    from tests.conftest import _make_user
+
     from app.modules.auth.models import User
+    from tests.conftest import _make_user
 
     user = await _make_user(db_session, "toreject@test.com", UserRole.WAITER, is_approved=False, is_active=False)
     uid = user.id

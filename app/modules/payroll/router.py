@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.exceptions import AppException
 from app.core.permissions import Permission
-from app.core.security import require_approved_user, require_permission
+from app.core.security import require_any_permission, require_approved_user, require_permission
 from app.modules.auth.models import User
 from app.modules.payroll.models import WorkEntry, WorkEntryStatus, WorkEntryType
 from app.modules.payroll.schemas import (
@@ -17,10 +17,11 @@ from app.modules.payroll.schemas import (
     PayrollAdjustmentRead,
     PayrollMonthSettingsRead,
     PayrollMonthSettingsUpsert,
-    PayrollRoleDefaultRead,
-    PayrollRoleDefaultUpsert,
     PayrollRecordCreate,
     PayrollRecordRead,
+    PayrollRoleDefaultRead,
+    PayrollRoleDefaultUpsert,
+    PersonRead,
     SalaryBreakdown,
     StaffProfileRead,
     StaffProfileUpsert,
@@ -35,6 +36,7 @@ router = APIRouter(prefix="/payroll", tags=["Payroll"])
 _pay_edit   = Depends(require_permission(Permission.PAYROLL_EDIT))
 _hours_sub  = Depends(require_permission(Permission.PAYROLL_HOURS_SUBMIT))
 _hours_appr = Depends(require_permission(Permission.PAYROLL_HOURS_APPROVE))
+_pick_staff = Depends(require_any_permission(Permission.PAYROLL_EDIT, Permission.PAYROLL_HOURS_APPROVE))
 
 
 async def _payroll_read_user_filter(current_user: User, db: AsyncSession) -> uuid.UUID | None:
@@ -43,10 +45,16 @@ async def _payroll_read_user_filter(current_user: User, db: AsyncSession) -> uui
         return None
     if await _check_permission(Permission.PAYROLL_HOURS_SUBMIT, current_user, db):
         return current_user.id
-    raise AppException(status_code=status.HTTP_403, detail="Insufficient permissions.", code="insufficient_permissions")
+    raise AppException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient permissions.", code="insufficient_permissions")
 
 
 # ── Staff profiles ────────────────────────────────────────────────────────────
+
+@router.get("/people", response_model=list[PersonRead], dependencies=[_pick_staff])
+async def list_people(db: AsyncSession = Depends(get_db)) -> list[PersonRead]:
+    """Staff pickers need names without the `users.manage` permission."""
+    return [PersonRead.model_validate(u) for u in await PayrollService(db).list_people()]
+
 
 @router.get("/staff", response_model=list[StaffProfileRead])
 async def list_staff_profiles(

@@ -1,123 +1,55 @@
 import { useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
-import AppLogo from '../components/AppLogo'
-import { useT } from '../i18n'
-import Input from '../components/Input'
-import Button from '../components/Button'
-import { resetPassword } from '../api/auth'
+import { Link } from 'react-router-dom'
+import { useMutation } from '@tanstack/react-query'
 import { apiErr } from '../api/apiErr'
+import { resetPassword } from '../api/auth'
+import AuthCard from '../components/AuthCard'
+import Button from '../components/Button'
+import Input from '../components/Input'
+import Notice from '../components/Notice'
+import PasswordInput from '../components/PasswordInput'
+import { useT } from '../i18n'
+import { noToast } from '../lib/noToast'
 
 export default function ForgotPassword() {
   const { t } = useT()
-  const navigate = useNavigate()
-  const [form, setForm] = useState({ email: '', token: '', new_password: '', confirm: '' })
-  const [error, setError] = useState('')
-  const [success, setSuccess] = useState(false)
-  const [loading, setLoading] = useState(false)
+  const [form, setForm] = useState({ email: '', token: '', password: '', confirm: '' })
+  const field = (key) => ({ value: form[key], onChange: (e) => setForm({ ...form, [key]: e.target.value }), required: true })
+  const mismatch = form.confirm !== '' && form.confirm !== form.password
 
-  const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }))
-
-  const handleSubmit = async (e) => {
-    e.preventDefault()
-    setError('')
-    if (form.new_password !== form.confirm) {
-      setError(t('forgot.err_pw_match'))
-      return
-    }
-    setLoading(true)
-    try {
-      await resetPassword({
-        email: form.email,
-        token: form.token.trim().toUpperCase(),
-        new_password: form.new_password,
-      })
-      setSuccess(true)
-    } catch (err) {
-      setError(apiErr(err, t))
-    } finally {
-      setLoading(false)
-    }
-  }
+  const resetMut = useMutation({
+    mutationFn: () => resetPassword({ email: form.email, token: form.token.trim().toUpperCase(), new_password: form.password }),
+    onError: noToast,
+  })
 
   return (
-    <div className="min-h-screen bg-surface flex items-center justify-center p-4">
-      <div className="w-full max-w-sm">
-        {/* Logo */}
-        <div className="text-center mb-8">
-          <div className="mx-auto mb-4 flex justify-center">
-            <AppLogo size="lg" />
-          </div>
-          <h1 className="text-2xl font-bold text-slate-800">Pisces</h1>
-          <p className="text-muted text-sm mt-1">{t('forgot.subtitle')}</p>
+    <AuthCard
+      subtitle={t('forgot.subtitle')}
+      footer={<Link to="/login" className="py-2.5 font-medium text-brand-600 hover:underline">{t('forgot.back_to_login')}</Link>}
+    >
+      {resetMut.isSuccess ? (
+        <div role="status" className="space-y-1 text-sm">
+          <p className="font-semibold text-slate-800">{t('forgot.success_title')}</p>
+          <p className="text-muted">{t('forgot.success_msg')}</p>
         </div>
-
-        <div className="bg-card rounded-2xl border border-border shadow-sm p-6">
-          {success ? (
-            <div className="text-center space-y-4">
-              <div className="text-4xl">✅</div>
-              <p className="text-sm font-semibold text-slate-800">{t('forgot.success_title')}</p>
-              <p className="text-sm text-muted">{t('forgot.success_msg')}</p>
-              <Button className="w-full justify-center" onClick={() => navigate('/login')}>
-                {t('forgot.back_to_login')}
-              </Button>
-            </div>
-          ) : (
-            <form onSubmit={handleSubmit} className="space-y-4">
-              <Input
-                label={t('forgot.email_label')}
-                type="email"
-                placeholder="staff@example.com"
-                value={form.email}
-                onChange={set('email')}
-                required
-                autoFocus
-              />
-              <Input
-                label={t('forgot.token_label')}
-                type="text"
-                placeholder={t('forgot.token_ph')}
-                value={form.token}
-                onChange={set('token')}
-                required
-                maxLength={8}
-                className="font-mono tracking-widest uppercase"
-              />
-              <Input
-                label={t('forgot.new_pw_label')}
-                type="password"
-                placeholder="••••••••"
-                value={form.new_password}
-                onChange={set('new_password')}
-                required
-              />
-              <Input
-                label={t('forgot.confirm_pw_label')}
-                type="password"
-                placeholder="••••••••"
-                value={form.confirm}
-                onChange={set('confirm')}
-                required
-              />
-
-              {error && (
-                <p className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-sm text-red-600">
-                  {error}
-                </p>
-              )}
-
-              <Button type="submit" className="w-full justify-center mt-2" disabled={loading}>
-                {loading ? t('forgot.submitting') : t('forgot.submit_btn')}
-              </Button>
-            </form>
-          )}
-        </div>
-
-        <p className="text-center text-sm text-muted mt-4">
-          <Link to="/login" className="text-brand-600 font-medium hover:underline">
-            {t('forgot.back_to_login')}
-          </Link>
-        </p>
-      </div>
-    </div>
+      ) : (
+        <form className="space-y-4" onSubmit={(e) => { e.preventDefault(); if (!mismatch) resetMut.mutate() }}>
+          <Input label={t('forgot.email_label')} type="email" autoComplete="username" autoFocus {...field('email')} />
+          <Input
+            label={t('forgot.token_label')} placeholder={t('forgot.token_ph')} maxLength={8} minLength={8}
+            autoComplete="one-time-code" autoCapitalize="characters" className="font-mono uppercase tracking-widest" {...field('token')}
+          />
+          <PasswordInput label={t('forgot.new_pw_label')} autoComplete="new-password" minLength={8} {...field('password')} />
+          <PasswordInput
+            label={t('forgot.confirm_pw_label')} autoComplete="new-password" {...field('confirm')}
+            error={mismatch ? t('forgot.err_pw_match') : undefined}
+          />
+          <Notice tone="error">{resetMut.error && apiErr(resetMut.error, t)}</Notice>
+          <Button type="submit" className="w-full justify-center" disabled={resetMut.isPending || mismatch}>
+            {t(resetMut.isPending ? 'forgot.submitting' : 'forgot.submit_btn')}
+          </Button>
+        </form>
+      )}
+    </AuthCard>
   )
 }

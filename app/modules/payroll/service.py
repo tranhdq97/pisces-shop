@@ -3,7 +3,7 @@ from __future__ import annotations
 import calendar
 import uuid
 from collections import defaultdict
-from datetime import date, timezone
+from datetime import UTC, date
 from datetime import datetime as dt
 
 from sqlalchemy import select
@@ -12,12 +12,13 @@ from sqlalchemy.orm import selectinload
 
 from app.core.enums import UserRole
 from app.core.exceptions import AppException
+from app.modules.auth.models import User
 from app.modules.payroll.models import (
     AdjustmentType,
     PayrollAdjustment,
     PayrollMonthSettings,
-    PayrollRoleDefault,
     PayrollRecord,
+    PayrollRoleDefault,
     PayrollStatus,
     StaffProfile,
     WorkEntry,
@@ -30,10 +31,10 @@ from app.modules.payroll.schemas import (
     PayrollAdjustmentRead,
     PayrollMonthSettingsRead,
     PayrollMonthSettingsUpsert,
-    PayrollRoleDefaultRead,
-    PayrollRoleDefaultUpsert,
     PayrollRecordCreate,
     PayrollRecordRead,
+    PayrollRoleDefaultRead,
+    PayrollRoleDefaultUpsert,
     SalaryBreakdown,
     StaffProfileRead,
     StaffProfileUpsert,
@@ -252,7 +253,50 @@ class PayrollService:
         )
         return res.scalar_one()
 
+    # ── Shared lookups ────────────────────────────────────────────────────────
+
+    async def _require_user(self, user_id: uuid.UUID) -> None:
+        if await self._db.get(User, user_id) is None:
+            raise AppException(status_code=404, detail="User not found.", code="user_not_found")
+
+    async def _get_entry(self, entry_id: uuid.UUID) -> WorkEntry:
+        result = await self._db.execute(
+            select(WorkEntry).options(selectinload(WorkEntry.user)).where(WorkEntry.id == entry_id)
+        )
+        entry = result.scalar_one_or_none()
+        if entry is None:
+            raise AppException(status_code=404, detail="Work entry not found.", code="work_entry_not_found")
+        return entry
+
+    async def _find_record(self, year: int, month: int, user_id: uuid.UUID) -> PayrollRecord | None:
+        result = await self._db.execute(
+            select(PayrollRecord).options(selectinload(PayrollRecord.user)).where(
+                PayrollRecord.user_id == user_id,
+                PayrollRecord.period_year == year,
+                PayrollRecord.period_month == month,
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def _assert_not_confirmed(self, year: int, month: int, user_id: uuid.UUID) -> None:
+        record = await self._find_record(year, month, user_id)
+        if record and record.status != PayrollStatus.DRAFT:
+            raise AppException(
+                status_code=409,
+                detail="Cannot modify adjustments after payroll is confirmed.",
+                code="payroll_already_confirmed",
+            )
+
     # ── Staff profiles ────────────────────────────────────────────────────────
+
+    async def list_people(self) -> list[User]:
+        """Active staff, for pickers."""
+        result = await self._db.execute(
+            select(User)
+            .where(User.is_approved.is_(True), User.is_active.is_(True))
+            .order_by(User.full_name)
+        )
+        return list(result.scalars().all())
 
     async def list_profiles(self, user_id: uuid.UUID | None = None) -> list[StaffProfileRead]:
         q = select(StaffProfile).options(selectinload(StaffProfile.user)).order_by(StaffProfile.created_at)
@@ -262,10 +306,7 @@ class PayrollService:
         return [_profile_to_read(p) for p in result.scalars().all()]
 
     async def upsert_profile(self, user_id: uuid.UUID, payload: StaffProfileUpsert, actor: str | None = None) -> StaffProfileRead:
-        from app.modules.auth.models import User  # avoid circular import
-        user_result = await self._db.execute(select(User).where(User.id == user_id))
-        if user_result.scalar_one_or_none() is None:
-            raise AppException(status_code=404, detail="User not found.", code="user_not_found")
+        await self._require_user(user_id)
 
         result = await self._db.execute(select(StaffProfile).where(StaffProfile.user_id == user_id))
         profile = result.scalar_one_or_none()
@@ -400,10 +441,7 @@ class PayrollService:
         auto_approve: bool = False,
         approved_by: str | None = None,
     ) -> WorkEntryRead:
-        from app.modules.auth.models import User
-        user_result = await self._db.execute(select(User).where(User.id == user_id))
-        if user_result.scalar_one_or_none() is None:
-            raise AppException(status_code=404, detail="User not found.", code="user_not_found")
+        await self._require_user(user_id)
 
         try:
             et = WorkEntryType(payload.entry_type)
@@ -420,7 +458,7 @@ class PayrollService:
         elif et == WorkEntryType.OVERTIME and ot_mult is None:
             raise AppException(status_code=400, detail="Overtime entries require ot_multiplier.", code="ot_multiplier_required")
 
-        now = dt.now(timezone.utc)
+        now = dt.now(UTC)
         entry = WorkEntry(
             user_id=user_id,
             work_date=payload.work_date,
@@ -441,12 +479,7 @@ class PayrollService:
         return _entry_to_read(entry)
 
     async def update_entry(self, entry_id: uuid.UUID, payload: WorkEntryUpdate) -> WorkEntryRead:
-        result = await self._db.execute(
-            select(WorkEntry).options(selectinload(WorkEntry.user)).where(WorkEntry.id == entry_id)
-        )
-        entry = result.scalar_one_or_none()
-        if entry is None:
-            raise AppException(status_code=404, detail="Work entry not found.", code="work_entry_not_found")
+        entry = await self._get_entry(entry_id)
         updates = payload.model_dump(exclude_unset=True)
         if "entry_type" in updates:
             try:
@@ -473,25 +506,15 @@ class PayrollService:
         return _entry_to_read(entry)
 
     async def approve_entry(self, entry_id: uuid.UUID, approved_by: str | None = None) -> WorkEntryRead:
-        result = await self._db.execute(
-            select(WorkEntry).options(selectinload(WorkEntry.user)).where(WorkEntry.id == entry_id)
-        )
-        entry = result.scalar_one_or_none()
-        if entry is None:
-            raise AppException(status_code=404, detail="Work entry not found.", code="work_entry_not_found")
+        entry = await self._get_entry(entry_id)
         entry.status = WorkEntryStatus.APPROVED
         entry.approved_by = approved_by
-        entry.approved_at = dt.now(timezone.utc)
+        entry.approved_at = dt.now(UTC)
         await self._db.flush()
         return _entry_to_read(entry)
 
     async def reject_entry(self, entry_id: uuid.UUID) -> WorkEntryRead:
-        result = await self._db.execute(
-            select(WorkEntry).options(selectinload(WorkEntry.user)).where(WorkEntry.id == entry_id)
-        )
-        entry = result.scalar_one_or_none()
-        if entry is None:
-            raise AppException(status_code=404, detail="Work entry not found.", code="work_entry_not_found")
+        entry = await self._get_entry(entry_id)
         entry.status = WorkEntryStatus.REJECTED
         entry.approved_by = None
         entry.approved_at = None
@@ -499,10 +522,7 @@ class PayrollService:
         return _entry_to_read(entry)
 
     async def delete_entry(self, entry_id: uuid.UUID) -> None:
-        result = await self._db.execute(select(WorkEntry).where(WorkEntry.id == entry_id))
-        entry = result.scalar_one_or_none()
-        if entry is None:
-            raise AppException(status_code=404, detail="Work entry not found.", code="work_entry_not_found")
+        entry = await self._get_entry(entry_id)
         await self._db.delete(entry)
         await self._db.flush()
 
@@ -523,22 +543,9 @@ class PayrollService:
     async def create_adjustment(
         self, year: int, month: int, payload: PayrollAdjustmentCreate, created_by: str | None = None
     ) -> PayrollAdjustmentRead:
-        from app.modules.auth.models import User
-        user_result = await self._db.execute(select(User).where(User.id == payload.user_id))
-        if user_result.scalar_one_or_none() is None:
-            raise AppException(status_code=404, detail="User not found.", code="user_not_found")
+        await self._require_user(payload.user_id)
 
-        # Block if payroll record is already confirmed or paid
-        rec_result = await self._db.execute(
-            select(PayrollRecord).where(
-                PayrollRecord.user_id == payload.user_id,
-                PayrollRecord.period_year == year,
-                PayrollRecord.period_month == month,
-            )
-        )
-        existing_rec = rec_result.scalar_one_or_none()
-        if existing_rec and existing_rec.status != PayrollStatus.DRAFT:
-            raise AppException(status_code=409, detail="Cannot modify adjustments after payroll is confirmed.", code="payroll_already_confirmed")
+        await self._assert_not_confirmed(year, month, payload.user_id)
         adj = PayrollAdjustment(
             user_id=payload.user_id,
             period_year=year,
@@ -559,25 +566,25 @@ class PayrollService:
         if adj is None:
             raise AppException(status_code=404, detail="Adjustment not found.", code="adjustment_not_found")
 
-        # Block if payroll record is already confirmed or paid
-        rec_result = await self._db.execute(
-            select(PayrollRecord).where(
-                PayrollRecord.user_id == adj.user_id,
-                PayrollRecord.period_year == adj.period_year,
-                PayrollRecord.period_month == adj.period_month,
-            )
-        )
-        existing_rec = rec_result.scalar_one_or_none()
-        if existing_rec and existing_rec.status != PayrollStatus.DRAFT:
-            raise AppException(status_code=409, detail="Cannot modify adjustments after payroll is confirmed.", code="payroll_already_confirmed")
+        await self._assert_not_confirmed(adj.period_year, adj.period_month, adj.user_id)
 
         await self._db.delete(adj)
         await self._db.flush()
 
     # ── Salary breakdown ──────────────────────────────────────────────────────
 
-    async def get_salary_breakdowns(self, year: int, month: int, user_id: uuid.UUID | None = None) -> list[SalaryBreakdown]:
-        """Compute salary breakdown from approved work entries + adjustments for all staff (or one user if user_id is set)."""
+    async def get_salary_breakdowns(
+        self,
+        year: int,
+        month: int,
+        user_id: uuid.UUID | None = None,
+        *,
+        recompute: bool = False,
+    ) -> list[SalaryBreakdown]:
+        """Compute salary breakdown from approved work entries + adjustments for all staff (or one user if user_id is set).
+
+        Confirmed payslips return the figures frozen at confirmation unless `recompute` is set.
+        """
         date_from = date(year, month, 1)
         date_to   = date(year, month, calendar.monthrange(year, month)[1])
 
@@ -729,6 +736,17 @@ class PayrollService:
                 payroll_record_id=rec.id if rec else None,
             ))
 
+        if not recompute:
+            frozen = {
+                uid: SalaryBreakdown.model_validate(rec.breakdown_snapshot).model_copy(
+                    update={"payroll_status": rec.status, "payroll_record_id": rec.id}
+                )
+                for uid, rec in records.items()
+                if rec.status != PayrollStatus.DRAFT and rec.breakdown_snapshot
+            }
+            live = {row.user_id: row for row in result}
+            result = sorted({**live, **frozen}.values(), key=lambda row: row.user_name)
+
         if user_id is not None:
             return [row for row in result if row.user_id == user_id]
         return result
@@ -750,19 +768,9 @@ class PayrollService:
     async def upsert_record(
         self, year: int, month: int, payload: PayrollRecordCreate, created_by: str | None = None
     ) -> PayrollRecordRead:
-        from app.modules.auth.models import User
-        user_result = await self._db.execute(select(User).where(User.id == payload.user_id))
-        if user_result.scalar_one_or_none() is None:
-            raise AppException(status_code=404, detail="User not found.", code="user_not_found")
+        await self._require_user(payload.user_id)
 
-        result = await self._db.execute(
-            select(PayrollRecord).options(selectinload(PayrollRecord.user)).where(
-                PayrollRecord.user_id == payload.user_id,
-                PayrollRecord.period_year == year,
-                PayrollRecord.period_month == month,
-            )
-        )
-        record = result.scalar_one_or_none()
+        record = await self._find_record(year, month, payload.user_id)
         total  = payload.basic_pay + payload.overtime_pay + payload.bonus - payload.deduction
 
         if record is None:
@@ -791,6 +799,7 @@ class PayrollService:
             record.deduction      = payload.deduction
             record.total_pay      = max(0, total)
             record.notes          = payload.notes
+            record.breakdown_snapshot = None  # figures were typed in, not derived from the breakdown
 
         await self._db.flush()
         loaded = await self._load_record_for_read(record.id)
@@ -800,29 +809,20 @@ class PayrollService:
         self, year: int, month: int, user_id: uuid.UUID, confirmed_by: str | None = None
     ) -> PayrollRecordRead:
         """Create/update PayrollRecord with values computed from approved work entries + adjustments."""
-        from app.modules.auth.models import User
-        user_result = await self._db.execute(select(User).where(User.id == user_id))
-        if user_result.scalar_one_or_none() is None:
-            raise AppException(status_code=404, detail="User not found.", code="user_not_found")
+        await self._require_user(user_id)
 
-        breakdowns = await self.get_salary_breakdowns(year, month)
-        bd = next((b for b in breakdowns if b.user_id == user_id), None)
+        breakdowns = await self.get_salary_breakdowns(year, month, user_id, recompute=True)
+        bd = breakdowns[0] if breakdowns else None
+        snapshot = bd.model_dump(mode="json") if bd else None
 
         basic_pay    = bd.regular_pay  if bd else 0.0
-        overtime_hours = sum(l.hours for l in bd.ot_lines) if bd else 0.0
+        overtime_hours = sum(line.hours for line in bd.ot_lines) if bd else 0.0
         overtime_pay = bd.ot_pay       if bd else 0.0
         bonus        = bd.bonus_total  if bd else 0.0
         deduction    = bd.deduction_total if bd else 0.0
         total        = (basic_pay + overtime_pay + bonus) - deduction
 
-        result = await self._db.execute(
-            select(PayrollRecord).options(selectinload(PayrollRecord.user)).where(
-                PayrollRecord.user_id == user_id,
-                PayrollRecord.period_year == year,
-                PayrollRecord.period_month == month,
-            )
-        )
-        record = result.scalar_one_or_none()
+        record = await self._find_record(year, month, user_id)
 
         if record is None:
             record = PayrollRecord(
@@ -837,6 +837,7 @@ class PayrollService:
                 total_pay=max(0, total),
                 status=PayrollStatus.CONFIRMED,
                 confirmed_by=confirmed_by,
+                breakdown_snapshot=snapshot,
                 created_by=confirmed_by,
             )
             self._db.add(record)
@@ -851,20 +852,14 @@ class PayrollService:
             record.total_pay      = max(0, total)
             record.status         = PayrollStatus.CONFIRMED
             record.confirmed_by   = confirmed_by
+            record.breakdown_snapshot = snapshot
 
         await self._db.flush()
         loaded = await self._load_record_for_read(record.id)
         return _record_to_read(loaded)
 
     async def _get_record(self, year: int, month: int, user_id: uuid.UUID) -> PayrollRecord:
-        result = await self._db.execute(
-            select(PayrollRecord).options(selectinload(PayrollRecord.user)).where(
-                PayrollRecord.user_id == user_id,
-                PayrollRecord.period_year == year,
-                PayrollRecord.period_month == month,
-            )
-        )
-        record = result.scalar_one_or_none()
+        record = await self._find_record(year, month, user_id)
         if record is None:
             raise AppException(status_code=404, detail="Payroll record not found.", code="payroll_not_found")
         return record

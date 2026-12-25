@@ -54,8 +54,7 @@ async def upload_about_tiktok_qr(
     db: AsyncSession = Depends(get_db),
 ) -> AboutPublicRead:
     """Replace the landing-page TikTok QR image (superadmin)."""
-    raw = await file.read()
-    return await AboutService(db).upload_tiktok_qr(raw, file.filename, file.content_type)
+    return await AboutService(db).upload_tiktok_qr(file)
 
 
 @router.delete("/tiktok-qr", response_model=AboutPublicRead, dependencies=[_superadmin_only])
@@ -70,8 +69,7 @@ async def upload_about_media(
     db: AsyncSession = Depends(get_db),
 ) -> AboutMediaRead:
     """Upload one image or video for the public catalog (superadmin)."""
-    raw = await file.read()
-    return await AboutService(db).upload_media(raw, file.filename, file.content_type)
+    return await AboutService(db).upload_media(file)
 
 
 @router.delete("/media/{media_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[_superadmin_only])

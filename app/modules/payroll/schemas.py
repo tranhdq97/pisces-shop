@@ -3,10 +3,19 @@ from datetime import date, datetime
 
 from pydantic import BaseModel, Field
 
-from app.modules.payroll.models import AdjustmentType, PayrollStatus, WorkEntryStatus, WorkEntryType
-
+from app.modules.payroll.models import AdjustmentType, WorkEntryType
 
 # ── Staff profiles ────────────────────────────────────────────────────────────
+
+class PersonRead(BaseModel):
+    """Just enough of a user for a staff picker."""
+
+    id: uuid.UUID
+    full_name: str
+    role: str
+
+    model_config = {"from_attributes": True}
+
 
 class StaffProfileUpsert(BaseModel):
     position: str | None = Field(default=None, max_length=100)
@@ -46,7 +55,7 @@ class WorkEntryCreate(BaseModel):
     ot_multiplier: float | None = Field(default=None, ge=1.0, le=10.0)
     clock_in: datetime | None = None
     clock_out: datetime | None = None
-    hours_worked: float | None = Field(default=None, ge=0)
+    hours_worked: float | None = Field(default=None, ge=0, le=24)
     note: str | None = None
     user_id: uuid.UUID | None = Field(
         default=None,
@@ -60,7 +69,7 @@ class WorkEntryUpdate(BaseModel):
     ot_multiplier: float | None = Field(default=None, ge=1.0, le=10.0)
     clock_in: datetime | None = None
     clock_out: datetime | None = None
-    hours_worked: float | None = Field(default=None, ge=0)
+    hours_worked: float | None = Field(default=None, ge=0, le=24)
     note: str | None = None
 
 
@@ -88,7 +97,7 @@ class WorkEntryRead(BaseModel):
 
 class PayrollAdjustmentCreate(BaseModel):
     user_id: uuid.UUID
-    adj_type: str  # "bonus" | "deduction"
+    adj_type: AdjustmentType
     amount: float = Field(ge=0)
     reason: str | None = Field(default=None, max_length=200)
 

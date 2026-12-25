@@ -1,10 +1,8 @@
 """Dashboard inventory cost excludes automatic order stock holds."""
 import uuid
-from datetime import date
 from decimal import Decimal
 
-import pytest
-
+from app.core.shop_time import shop_today
 from app.modules.dashboard.service import DashboardService
 from app.modules.inventory.models import StockItem
 from app.modules.inventory.schemas import StockEntryCreate
@@ -16,7 +14,7 @@ from app.modules.orders.service import OrderService
 from app.modules.recipes.models import RecipeItem
 from app.modules.tables.models import Table
 
-TODAY = date.today()
+TODAY = shop_today()
 
 
 async def _make_table(db):

@@ -1,11 +1,5 @@
 import client from './client'
 
-export const getOrderFormDefaults = () =>
-  client.get('/orders/defaults').then((r) => r.data)
-
-export const patchOrderFormDefaults = (body) =>
-  client.patch('/orders/defaults', body).then((r) => r.data)
-
 export const getOrders = (params = {}) =>
   client
     .get('/orders', {
@@ -13,8 +7,6 @@ export const getOrders = (params = {}) =>
       paramsSerializer: { indexes: null },
     })
     .then((r) => r.data)
-
-export const getOrder = (id) => client.get(`/orders/${id}`).then((r) => r.data)
 
 export const getOrderPayment = (orderId) =>
   client.get(`/orders/${orderId}/payment`).then((r) => r.data)

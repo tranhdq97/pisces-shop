@@ -1,9 +1,8 @@
 import uuid
+from decimal import Decimal
 from enum import StrEnum
 
-from decimal import Decimal
-
-from sqlalchemy import DateTime, ForeignKey, Numeric, String, Text
+from sqlalchemy import DateTime, ForeignKey, Index, Numeric, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -21,10 +20,23 @@ class PaymentMethod(StrEnum):
     MIXED = "mixed"
 
 
+class PaymentKind(StrEnum):
+    SALE = "sale"
+    REFUND = "refund"  # negative amounts, linked to the original sale
+
+
 class CashierShift(Base):
     """POS cash drawer shift — one open shift at a time."""
 
     __tablename__ = "cashier_shifts"
+    __table_args__ = (
+        Index(
+            "uq_cashier_shifts_one_open",
+            "status",
+            unique=True,
+            postgresql_where=text("status = 'open'"),
+        ),
+    )
 
     status: Mapped[str] = mapped_column(
         String(20),
@@ -46,9 +58,20 @@ class CashierShift(Base):
 
 
 class Payment(Base):
-    """Recorded checkout (table bill or future takeaway pay)."""
+    """Recorded checkout (table bill or takeaway), or a refund of one."""
 
     __tablename__ = "payments"
+    __table_args__ = (Index("ix_payments_created_at", "created_at"),)
+
+    kind: Mapped[str] = mapped_column(
+        String(10), nullable=False, default=PaymentKind.SALE, server_default="sale"
+    )
+    refund_of_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("payments.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
 
     shift_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

@@ -18,9 +18,6 @@ export const updateTemplate = (id, data) =>
 export const deleteTemplate = (id) =>
   client.delete(`/financials/templates/${id}`).then((r) => r.data)
 
-export const getEntries = (year, month) =>
-  client.get('/financials/entries', { params: { year, month } }).then((r) => r.data)
-
 export const createEntry = (year, month, data) =>
   client.post('/financials/entries', data, { params: { year, month } }).then((r) => r.data)
 

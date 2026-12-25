@@ -4,10 +4,11 @@ services:
     container_name: pisces-shop-db
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      # Used only when the volume is first created; later, change it with ALTER USER as well.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
       POSTGRES_DB: pisces_db
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"  # this machine only
     volumes:
       - pisces_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -25,12 +26,13 @@ services:
     ports:
       - "8002:8000"
     environment:
-      DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/pisces_db
+      DATABASE_URL: postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:-postgres}@db:5432/pisces_db
     env_file:
       - compose.env
     volumes:
-      # Persist landing-page uploads across image rebuilds (maps to /app/data/about_media in the container).
+      # Keep public page uploads when the container is recreated.
       - ./data/about_media:/app/data/about_media
+      - ./data/about_site:/app/data/about_site
     depends_on:
       db:
         condition: service_healthy

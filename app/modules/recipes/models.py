@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import uuid
+from typing import TYPE_CHECKING
 
 from sqlalchemy import ForeignKey, Integer, Numeric, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.base_model import Base
+
+if TYPE_CHECKING:
+    from app.modules.inventory.models import StockItem
+    from app.modules.menu.models import MenuItem
 
 
 class RecipeItem(Base):
@@ -34,8 +39,8 @@ class RecipeItem(Base):
     substitute_group: Mapped[int | None] = mapped_column(Integer, nullable=True)
     priority: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
-    menu_item: Mapped["MenuItem"] = relationship("MenuItem", foreign_keys=[menu_item_id], lazy="raise")  # type: ignore[name-defined]
-    stock_item: Mapped["StockItem"] = relationship("StockItem", foreign_keys=[stock_item_id], lazy="raise")  # type: ignore[name-defined]
+    menu_item: Mapped[MenuItem] = relationship("MenuItem", foreign_keys=[menu_item_id], lazy="raise")
+    stock_item: Mapped[StockItem] = relationship("StockItem", foreign_keys=[stock_item_id], lazy="raise")
 
 
 class RecipeStep(Base):

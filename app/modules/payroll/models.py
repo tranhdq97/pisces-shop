@@ -3,12 +3,16 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from sqlalchemy import Date, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.base_model import Base
+
+if TYPE_CHECKING:
+    from app.modules.auth.models import User
 
 
 class PayrollStatus(StrEnum):
@@ -39,8 +43,9 @@ class PayrollRoleDefault(Base):
     """Norm: weekly hours + typical working days/month per role (templates; overrides on StaffProfile)."""
 
     __tablename__ = "payroll_role_defaults"
+    __table_args__ = (UniqueConstraint("role", name="uq_payroll_role_defaults_role"),)
 
-    role: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
+    role: Mapped[str] = mapped_column(String(50), nullable=False)
     weekly_hours: Mapped[float | None] = mapped_column(Numeric(6, 2), nullable=True)
     working_days_per_month: Mapped[float | None] = mapped_column(Numeric(6, 2), nullable=True)
     hours_per_day: Mapped[float | None] = mapped_column(Numeric(5, 2), nullable=True)
@@ -83,7 +88,7 @@ class StaffProfile(Base):
     hours_per_day: Mapped[float | None] = mapped_column(Numeric(5, 2), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    user: Mapped["User"] = relationship("User", foreign_keys=[user_id], lazy="raise")  # type: ignore[name-defined]
+    user: Mapped[User] = relationship("User", foreign_keys=[user_id], lazy="raise")
 
 
 class WorkEntry(Base):
@@ -109,7 +114,7 @@ class WorkEntry(Base):
     approved_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    user: Mapped["User"] = relationship("User", foreign_keys=[user_id], lazy="raise")  # type: ignore[name-defined]
+    user: Mapped[User] = relationship("User", foreign_keys=[user_id], lazy="raise")
 
 
 class PayrollAdjustment(Base):
@@ -130,7 +135,7 @@ class PayrollAdjustment(Base):
     reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
     created_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
-    user: Mapped["User"] = relationship("User", foreign_keys=[user_id], lazy="raise")  # type: ignore[name-defined]
+    user: Mapped[User] = relationship("User", foreign_keys=[user_id], lazy="raise")
 
 
 class PayrollRecord(Base):
@@ -161,6 +166,8 @@ class PayrollRecord(Base):
     status: Mapped[str] = mapped_column(String(20), default=PayrollStatus.DRAFT, nullable=False)
     confirmed_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
     paid_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # SalaryBreakdown as confirmed, so later edits to hours or rates cannot change a closed payslip.
+    breakdown_snapshot: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     created_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
-    user: Mapped["User"] = relationship("User", foreign_keys=[user_id], lazy="raise")  # type: ignore[name-defined]
+    user: Mapped[User] = relationship("User", foreign_keys=[user_id], lazy="raise")

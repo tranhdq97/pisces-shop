@@ -30,11 +30,13 @@ Pisces Shop là ứng dụng quản lý F&B (Food & Beverage) với giao diện 
 |--------|-----------|
 | **Dashboard** | KPI tổng quan, doanh thu, biểu đồ theo giờ, top món bán |
 | **Menu** | Quản lý danh mục và món ăn (giá, thứ tự) |
-| **Bàn** | Trạng thái bàn realtime, thanh toán, ghi nhận dọn bàn |
-| **Đơn hàng** | Tạo/theo dõi đơn, FSM trạng thái, lọc theo ngày/bàn |
+| **Đơn hàng** | Đơn tại bàn và mang đi, sơ đồ bàn, thanh toán, giảm giá, hoàn tiền |
+| **Bếp** | Đơn đang chờ và đang làm, giao từng món |
+| **Tiền ca** | Mở/kết ca, tiền mặt và chuyển khoản dự kiến |
 | **Kho** | Nhập/xuất nguyên liệu, theo dõi tồn kho, chi phí |
-| **Công thức** | Liên kết món ăn với nguyên liệu kho |
+| **Công thức** | Liên kết món ăn với nguyên liệu kho, nguyên liệu thay thế, giá vốn |
 | **Bảng lương** | Hồ sơ nhân viên, chấm công, tính lương |
+| **Tài chính** | Doanh thu, chi phí, lãi lỗ theo tháng/năm |
 | **SOP** | Quy trình chuẩn (Standard Operating Procedure), phân quyền đọc theo vai trò |
 | **Người dùng** | Duyệt đăng ký, quản lý tài khoản |
 | **Phân quyền** | Quản lý roles & permissions linh hoạt (RBAC) |
@@ -63,6 +65,10 @@ pisces-shop/
 │   │   ├── inventory/          # Kho nguyên liệu
 │   │   ├── recipes/            # Công thức
 │   │   ├── payroll/            # Bảng lương
+│   │   ├── cashier/            # Ca thu ngân, thanh toán, hoàn tiền
+│   │   ├── financials/         # Lãi lỗ, chi phí
+│   │   ├── suppliers/          # Nhà cung cấp
+│   │   ├── about/              # Trang giới thiệu cho khách
 │   │   ├── sop/                # Quy trình chuẩn
 │   │   ├── dashboard/          # Thống kê
 │   │   └── rbac/               # Phân quyền
@@ -80,9 +86,11 @@ pisces-shop/
     └── src/
         ├── api/                # Axios API clients
         ├── components/         # UI components dùng chung
+        ├── features/           # Phần giao diện và logic riêng của từng trang
         ├── hooks/              # useAuth, ...
         ├── i18n/               # Đa ngôn ngữ (vi/en)
-        └── pages/              # Trang ứng dụng
+        ├── lib/                # Tiền, ngày giờ, số lượng, thông báo...
+        └── pages/              # Trang ứng dụng (mỏng, ghép từ features/)
 ```
 
 **Stack:**
@@ -94,7 +102,7 @@ pisces-shop/
 ## Yêu cầu hệ thống
 
 - Python **3.11+**
-- Node.js **18+**
+- Node.js **22.12+** (nên dùng 24)
 - PostgreSQL **14+**
 
 Chạy **toàn bộ stack bằng Docker** (không cần Python/Node trên máy host) — xem [Docker Compose](#docker-compose-macos--linux).
@@ -105,7 +113,7 @@ Chạy **toàn bộ stack bằng Docker** (không cần Python/Node trên máy h
 
 ### Docker Compose (macOS & Linux)
 
-Một lệnh dựng **PostgreSQL**, **FastAPI** và **frontend đã build** (static trong `frontend/dist`, phục vụ cùng cổng 8000 — giống mục [Deploy production](#deploy-production)).
+Một lệnh dựng **PostgreSQL**, **FastAPI** và **frontend đã build** (static trong `frontend/dist`, mở tại cổng 8002 — giống mục [Deploy production](#deploy-production)).
 
 **Yêu cầu**
 
@@ -125,9 +133,11 @@ cd pisces-shop
 
 Script sẽ: kiểm tra Docker đang chạy, tạo `compose.env` từ `compose.env.example` nếu chưa có, rồi `docker compose up -d --build`.
 
-- **Ứng dụng (UI + API cùng origin):** http://localhost:8000  
-- **Swagger:** http://localhost:8000/docs  
-- **PostgreSQL (host):** `localhost:5432` — user / password / database: `postgres` / `postgres` / `pisces_db` (chỉ dùng cho dev).
+- **Ứng dụng (UI + API cùng origin):** http://localhost:8002
+- **Swagger:** http://localhost:8002/docs
+- **PostgreSQL (host):** `localhost:5432` — user / password / database: `postgres` / `postgres` / `pisces_db`. Cổng này chỉ mở cho chính máy đó.
+
+Đặt mật khẩu database khác bằng `POSTGRES_PASSWORD=...` trong file `.env` ở thư mục gốc **trước lần chạy đầu tiên**. Nếu database đã có dữ liệu, chạy thêm `ALTER USER postgres PASSWORD '...'` trong PostgreSQL.
 
 **Lần đầu — tạo superadmin**
 
@@ -153,6 +163,8 @@ docker compose down           # tắt container (giữ volume DB)
 docker compose down -v        # tắt và xóa volume (mất dữ liệu DB trong Docker)
 ```
 
+Container web tự chạy `alembic upgrade head` mỗi lần khởi động. Ảnh và video của trang giới thiệu nằm trong `data/about_media` và `data/about_site` — nhớ sao lưu cùng database.
+
 Biến môi trường cho container web: file **`compose.env`** (không commit; mẫu là `compose.env.example`). `DATABASE_URL` được gán trong `docker-compose.yml` (host `db`), không cần sửa trừ khi bạn đổi stack.
 
 ---
@@ -170,7 +182,7 @@ source venv/bin/activate        # macOS/Linux
 # hoặc: venv\Scripts\activate   # Windows
 
 # 3. Cài dependencies
-pip install -r requirements.txt
+pip install -r requirements-dev.txt   # máy chủ production chỉ cần requirements.txt
 
 # 4. Tạo file .env từ mẫu
 cp .env.example .env
@@ -225,8 +237,11 @@ SECRET_KEY=change-me-to-a-long-random-string
 # Chế độ debug
 DEBUG=false
 
-# Thời gian hết hạn JWT (phút)
-ACCESS_TOKEN_EXPIRE_MINUTES=30
+# Thời gian giữ đăng nhập (phút)
+ACCESS_TOKEN_EXPIRE_MINUTES=240
+
+# Tuỳ chọn: múi giờ của quán, dùng để tính ngày cho đơn hàng, báo cáo và SOP
+SHOP_TIMEZONE=Asia/Ho_Chi_Minh
 ```
 
 ---
@@ -279,7 +294,7 @@ Tài khoản superadmin được tạo với `is_active=True`, `is_approved=True
 | `admin` | Quản lý toàn bộ nghiệp vụ |
 | `manager` | Tương tự admin, quản lý vận hành |
 | `waiter` | Phục vụ: tạo đơn, thanh toán, dọn bàn |
-| `kitchen` | Nhà bếp: xem & bắt đầu xử lý đơn |
+| `kitchen` | Nhà bếp: xem, bắt đầu và báo xong đơn |
 
 ### Luồng đăng ký
 
@@ -297,15 +312,19 @@ Mỗi vai trò có tập hợp permissions cụ thể. Superadmin có thể tùy
 | `dashboard.view` | Xem dashboard |
 | `menu.view` / `menu.edit` | Xem/sửa menu |
 | `orders.view` / `orders.edit` | Xem/tạo/sửa đơn |
-| `orders.start` | Chuyển đơn sang In Progress (bếp) |
+| `orders.start` | Màn hình bếp: bắt đầu làm và báo xong đơn |
 | `tables.view` / `tables.edit` | Xem/quản lý bàn |
-| `tables.pay` | Thanh toán bàn |
+| `tables.pay` | Thu tiền (tại bàn và mang đi) |
+| `cashier.view` / `cashier.manage` | Xem ca / mở và kết ca |
 | `tables.clear` | Ghi nhận dọn bàn |
 | `inventory.view` / `inventory.edit` | Xem/quản lý kho |
 | `recipe.view` / `recipe.edit` | Xem/quản lý công thức |
 | `payroll.view` / `payroll.edit` | Xem/quản lý bảng lương |
 | `payroll.hours_submit` | Nhân viên nộp giờ làm |
+| `payroll.hours_approve` | Duyệt giờ làm |
+| `financials.view` / `financials.edit` | Xem/sửa tài chính |
 | `sop.view` / `sop.edit` | Xem/soạn SOP |
+| `sop.violation_review` | Duyệt báo cáo vi phạm SOP |
 | `users.manage` | Quản lý người dùng |
 | `roles.manage` | Quản lý phân quyền |
 
@@ -313,56 +332,24 @@ Mỗi vai trò có tập hợp permissions cụ thể. Superadmin có thể tùy
 
 ## Tính năng theo module
 
-### Dashboard (`/`)
-- KPI: doanh thu hôm nay, số đơn, giá trị trung bình, chi phí kho
-- Biểu đồ doanh thu theo giờ (tự động đổi sang múi giờ local)
-- Top món bán theo danh mục, với tab lọc theo danh mục
+Hướng dẫn từng màn hình: [HUONG_DAN_SU_DUNG.md](HUONG_DAN_SU_DUNG.md) (tiếng Việt) và [docs/USER_GUIDE.md](docs/USER_GUIDE.md) (English). Các quy tắc nghiệp vụ cần biết khi sửa code:
 
-### Menu (`/menu`)
-- Quản lý danh mục (tên, thứ tự hiển thị)
-- Quản lý món ăn (tên, giá, danh mục)
-- Xóa danh mục bị chặn nếu còn món bên trong
+### Đơn hàng, bàn và bếp (`/orders`, `/kitchen`)
+- Trạng thái: `pending` → `in_progress` → `delivered` → `completed`; có thể huỷ trước khi hoàn thành.
+- Kho được trừ **ngay khi tạo đơn**, tính lại khi sửa món và trả lại khi huỷ đơn. Mỗi dòng món lưu lại nguyên liệu đã dùng.
+- Đơn chỉ thành `completed` khi đã thu tiền. Thu tiền cần có ca đang mở.
+- Chỉ superadmin sửa hoặc huỷ được đơn đã thanh toán. Đơn đã thu tiền không bao giờ bị xoá.
 
-### Bàn (`/tables`)
-- Trạng thái bàn: `FREE` / `OCCUPIED` / `NEEDS_CLEARING` / `CLOSED`
-- Thanh toán: tất cả đơn active → COMPLETED, bàn → NEEDS_CLEARING
-- Dọn bàn: cập nhật trạng thái về FREE
+### Tiền (`/cashier`, `/financials`, `/`)
+- **Doanh thu** = `orders.paid_amount` theo ngày thu tiền, trừ các khoản hoàn theo ngày hoàn. "Ngày" luôn tính theo `SHOP_TIMEZONE`.
+- **Hoàn tiền** là một dòng `payments` âm trong ca đang mở; khoản thu gốc giữ nguyên.
 
-### Đơn hàng (`/orders`)
-- Tạo đơn, thêm món, chọn bàn
-- FSM trạng thái: `PENDING` → `IN_PROGRESS` → `DELIVERED` → `COMPLETED`
-- Có thể cancel bất kỳ lúc nào khi đơn còn active
-- Lọc theo trạng thái, bàn, khoảng ngày
-- Sửa món khi đơn đang PENDING/IN_PROGRESS
-
-### Kho (`/inventory`)
-- Quản lý nguyên liệu (tên, đơn vị tính)
-- Nhập/xuất kho với giá đơn vị, tự tính tổng chi phí
-- Số lượng âm được phép (xuất/điều chỉnh kho)
-- Lịch sử nhập xuất lọc theo ngày
-
-### Công thức (`/recipes`)
-- Liên kết món ăn → nguyên liệu với định lượng
-- Hỗ trợ ghi chú cho từng nguyên liệu
+### Kho và công thức (`/inventory`, `/recipes`)
+- Dòng nhập/xuất do đơn hàng tạo ra (`created_by = "system"`) không xoá tay được.
+- Các dòng công thức cùng `substitute_group` là nguyên liệu thay thế nhau; `priority` nhỏ được dùng trước.
 
 ### Bảng lương (`/payroll`)
-- Hồ sơ nhân viên: chức vụ, lương cơ bản, hệ số giờ
-- Chấm công: nhập số giờ làm việc theo ngày
-- Tính lương theo kỳ (draft → confirmed → paid)
-- Hỗ trợ thưởng, khấu trừ, lương overtime
-
-### SOP (`/sop`)
-- Soạn thảo quy trình chuẩn dạng từng bước
-- Phân quyền đọc: chọn vai trò nào được xem SOP đó
-- Editor chỉ dành cho người có `sop.edit`
-
-### Người dùng (`/users`)
-- Danh sách người dùng đã được duyệt
-- Duyệt/từ chối tài khoản đăng ký mới (superadmin)
-
-### Phân quyền (`/roles`)
-- Xem và chỉnh permissions cho từng vai trò
-- Thay đổi có hiệu lực ngay sau khi người dùng refresh token
+- Bảng lương: `draft` → `confirmed` → `paid`. Bản đã chốt giữ số tiền tại thời điểm chốt: khoản thưởng/trừ của tháng đó bị khoá, còn ca làm sửa sau đó không làm đổi bảng lương.
 
 ---
 
@@ -370,36 +357,34 @@ Mỗi vai trò có tập hợp permissions cụ thể. Superadmin có thể tùy
 
 Tài liệu API đầy đủ tại: **http://localhost:8000/docs** (Swagger UI)
 
-Base URL: `http://localhost:8000/api/v1`
+Base URL: `http://localhost:8000/api/v1` (Docker: cổng 8002)
 
 ### Xác thực
 
 ```http
-POST /api/v1/auth/login
+POST /api/v1/auth/token
 Content-Type: application/x-www-form-urlencoded
 
 username=admin@shop.com&password=Admin1234
 ```
 
-Response:
-```json
-{
-  "access_token": "eyJ...",
-  "token_type": "bearer"
-}
-```
+Trình duyệt nhận phiên đăng nhập qua cookie `pisces_token` (HttpOnly, SameSite=Strict), nên JavaScript không đọc được token. `POST /auth/logout` xoá cookie.
 
-Sử dụng token trong header:
+Script và công cụ khác dùng `access_token` trong response:
+
 ```http
 Authorization: Bearer eyJ...
 ```
+
+Lỗi luôn có dạng `{"error": "...", "code": "..."}`. Giao diện dịch `code` qua khoá `errors.<code>`; `npm test` sẽ báo nếu một mã lỗi mới chưa có bản dịch.
 
 ### Các endpoint chính
 
 | Method | Path | Mô tả |
 |--------|------|-------|
 | `POST` | `/auth/register` | Đăng ký tài khoản |
-| `POST` | `/auth/login` | Đăng nhập |
+| `POST` | `/auth/token` | Đăng nhập |
+| `POST` | `/auth/logout` | Đăng xuất |
 | `GET` | `/auth/me` | Thông tin người dùng hiện tại |
 | `GET` | `/auth/users` | Danh sách người dùng |
 | `GET` | `/auth/pending` | Tài khoản chờ duyệt |
@@ -411,7 +396,7 @@ Authorization: Bearer eyJ...
 | `POST` | `/menu/items` | Tạo món ăn |
 | `GET` | `/orders` | Danh sách đơn hàng |
 | `POST` | `/orders` | Tạo đơn hàng |
-| `PATCH` | `/orders/{id}/status` | Cập nhật trạng thái đơn |
+| `PATCH` | `/orders/{id}/status` | Cập nhật trạng thái, huỷ và hoàn tiền |
 | `GET` | `/tables` | Danh sách bàn + trạng thái |
 | `PATCH` | `/tables/{id}/pay` | Thanh toán bàn |
 | `PATCH` | `/tables/{id}/clear` | Ghi nhận dọn bàn |
@@ -424,20 +409,20 @@ Authorization: Bearer eyJ...
 ## Chạy test
 
 ```bash
-# Tạo test database trước
-psql -c "CREATE DATABASE pisces_test;"
+# Backend — cần database pisces_test (test tự tạo và xoá bảng trong đó)
+docker compose exec db createdb -U postgres pisces_test     # chỉ lần đầu
+venv/bin/python -m pytest -q
+venv/bin/python -m pytest tests/api/test_auth_api.py -v     # một file
+venv/bin/ruff check .
 
-# Chạy toàn bộ test suite
-PYTHONPATH=. venv/bin/pytest tests/ -v
-
-# Chạy một file test cụ thể
-PYTHONPATH=. venv/bin/pytest tests/api/test_auth.py -v
-
-# Chạy với output chi tiết hơn
-PYTHONPATH=. venv/bin/pytest tests/ -v --tb=short
+# Frontend
+cd frontend
+npm run lint
+npm test
+npm run build
 ```
 
-Test dùng PostgreSQL (`pisces_test`) với SAVEPOINT isolation — dữ liệu không tồn tại giữa các test.
+Dùng PostgreSQL khác bằng biến `TEST_DATABASE_URL`. Dữ liệu không còn lại giữa các test. GitHub Actions (`.github/workflows/ci.yml`) chạy tất cả các lệnh trên, và chạy migrations trên database trống.
 
 ---
 
@@ -457,11 +442,12 @@ npm run build
 # Backend tự phục vụ frontend static files từ frontend/dist/
 PYTHONPATH=. venv/bin/uvicorn app.main:app \
   --host 0.0.0.0 \
-  --port 8000 \
-  --workers 4
+  --port 8000
 ```
 
-Cách phục vụ SPA + API trên một cổng này trùng với image **`Dockerfile`** dùng trong [Docker Compose](#docker-compose-macos--linux) (build `frontend/dist` rồi chạy uvicorn; production nên tăng `--workers`, đặt `SECRET_KEY` mạnh trong `compose.env` hoặc biến môi trường orchestrator).
+Chạy **một** worker là đủ cho một quán. Bộ đếm chống dò mật khẩu nằm trong bộ nhớ của từng worker, nên thêm worker sẽ nới lỏng giới hạn này; muốn nhiều worker thì chuyển `app/core/rate_limit.py` sang Redis hoặc PostgreSQL trước.
+
+Cách phục vụ SPA + API trên một cổng này trùng với image **`Dockerfile`** dùng trong [Docker Compose](#docker-compose-macos--linux) (build `frontend/dist` rồi chạy uvicorn; production cần đặt `SECRET_KEY` mạnh trong `compose.env` hoặc biến môi trường orchestrator).
 
 > **Lưu ý:** CORS production được cấu hình cho `https://pisces-shop.online`. Nếu deploy lên domain khác, cập nhật `origins` trong `app/main.py`.
 
@@ -469,7 +455,7 @@ Cách phục vụ SPA + API trên một cổng này trùng với image **`Docker
 
 - [ ] Tạo `SECRET_KEY` ngẫu nhiên dài (≥32 ký tự)
 - [ ] Đặt `DEBUG=false`
-- [ ] Dùng HTTPS
+- [ ] Dùng HTTPS (cookie đăng nhập chỉ có cờ `Secure` khi đi qua HTTPS)
 - [ ] Đặt `ACCESS_TOKEN_EXPIRE_MINUTES` phù hợp
 - [ ] Backup database định kỳ
 - [ ] Chạy `alembic upgrade head` trước khi deploy phiên bản mới

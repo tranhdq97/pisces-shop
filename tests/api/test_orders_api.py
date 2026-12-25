@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from app.modules.menu.schemas import CategoryCreate, MenuItemCreate
 from app.modules.menu.service import MenuService
-from app.modules.orders.models import OrderFlow, OrderStatus
+from app.modules.orders.models import OrderFlow
 from app.modules.orders.shop_settings_service import ShopSettingsService
 
 

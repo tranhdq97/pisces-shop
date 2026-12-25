@@ -23,7 +23,12 @@ export default defineConfig([
       },
     },
     rules: {
-      'no-unused-vars': ['error', { varsIgnorePattern: '^[A-Z_]' }],
+      'no-unused-vars': ['error', { varsIgnorePattern: '^[A-Z_]', argsIgnorePattern: '^[A-Z_]' }],
     },
+  },
+  {
+    // A provider and its hook read best side by side; a full reload when they change is fine.
+    files: ['src/hooks/useAuth.jsx', 'src/i18n/index.jsx'],
+    rules: { 'react-refresh/only-export-components': 'off' },
   },
 ])

@@ -1,14 +1,15 @@
 """Service-layer tests for DashboardService."""
 import uuid
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
+from app.core.shop_time import shop_today
 from app.modules.dashboard.service import DashboardService
 from app.modules.menu.schemas import CategoryCreate, MenuItemCreate
 from app.modules.menu.service import MenuService
 from app.modules.orders.models import Order, OrderStatus
 
-TODAY = date.today()
+TODAY = shop_today()
 
 
 async def _completed_order(db, price: float = 10.0, qty: int = 2):
@@ -20,6 +21,8 @@ async def _completed_order(db, price: float = 10.0, qty: int = 2):
     order = Order(
         table_id=None,
         status=OrderStatus.COMPLETED,
+        paid_at=datetime.now(UTC),
+        paid_amount=Decimal(str(price)) * qty,
         details=[{
             "item_id": str(item.id),
             "name": item.name,
@@ -85,6 +88,8 @@ async def test_summary_revenue_reflects_order_discount(db_session):
         status=OrderStatus.COMPLETED,
         discount_type="fixed",
         discount_value=Decimal("30"),
+        paid_at=datetime.now(UTC),
+        paid_amount=Decimal("70"),
         details=[{
             "item_id": str(item.id),
             "name": item.name,

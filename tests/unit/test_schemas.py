@@ -9,8 +9,6 @@ from app.core.enums import UserRole
 from app.modules.auth.schemas import UserCreate
 from app.modules.menu.schemas import CategoryCreate, MenuItemCreate
 from app.modules.orders.schemas import OrderCreate, OrderItemSchema
-from app.modules.sop.schemas import SOPTaskCreate
-
 
 # ---------------------------------------------------------------------------
 # UserCreate

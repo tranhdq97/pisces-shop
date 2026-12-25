@@ -29,8 +29,8 @@ echo "Đang build và khởi động db + web..."
 "${COMPOSE[@]}" up -d --build
 
 echo ""
-echo "Ứng dụng: http://localhost:8000"
-echo "API docs:  http://localhost:8000/docs"
+echo "Ứng dụng: http://localhost:8002"
+echo "API docs:  http://localhost:8002/docs"
 echo ""
 echo "Dữ liệu mẫu: nhóm SOP « SOP chung » (chào khách, xử lý sự cố, quy tắc & thưởng phạt) "
 echo "  được tạo tự động lần đầu backend khởi động nếu chưa có trong database."

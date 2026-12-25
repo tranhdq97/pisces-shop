@@ -59,6 +59,7 @@ async def pay_table(
         cash_amount=payload.cash_amount,
         discount_type=payload.discount_type,
         discount_value=payload.discount_value,
+        expected_total=payload.expected_total,
     )
     base = TableRead.model_validate(table).model_dump()
     return TablePayResponse(

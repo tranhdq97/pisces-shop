@@ -1,7 +1,6 @@
 import client from './client'
 
 export const getInventoryItems   = () => client.get('/inventory/items').then((r) => r.data)
-export const getLowStockItems    = () => client.get('/inventory/items/low-stock').then((r) => r.data)
 export const createInventoryItem = (data) => client.post('/inventory/items', data).then((r) => r.data)
 export const updateInventoryItem = (id, data) => client.patch(`/inventory/items/${id}`, data).then((r) => r.data)
 export const deleteInventoryItem = (id) => client.delete(`/inventory/items/${id}`)

@@ -1,22 +1,21 @@
 """Service-layer tests for OrderService."""
 import uuid
-from datetime import date
 from decimal import Decimal
 
 import pytest
 
 from app.core.exceptions import AppException
+from app.modules.cashier.models import PaymentMethod
+from app.modules.cashier.schemas import ShiftOpen
+from app.modules.cashier.service import CashierService
 from app.modules.menu.schemas import CategoryCreate, MenuItemCreate
 from app.modules.menu.service import MenuService
 from app.modules.orders.models import OrderFlow, OrderStatus
 from app.modules.orders.schemas import OrderCreate, OrderItemSchema, OrderPay, OrderUpdateStatus
 from app.modules.orders.service import OrderService
-from app.modules.cashier.models import PaymentMethod
-from app.modules.cashier.schemas import ShiftOpen
-from app.modules.cashier.service import CashierService
 from app.modules.orders.shop_settings_service import ShopSettingsService
 from app.modules.tables.models import Table
-
+from app.modules.tables.service import TableService
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -221,24 +220,25 @@ async def test_list_orders_pagination(db_session):
 async def test_status_pending_to_in_progress(db_session):
     item = await _menu_item(db_session)
     order = await _order(db_session, item.id)
-    updated, _warnings = await OrderService(db_session).update_status(
+    updated = await OrderService(db_session).update_status(
         order.id, OrderUpdateStatus(status=OrderStatus.IN_PROGRESS)
     )
     assert updated.status == OrderStatus.IN_PROGRESS
 
 
-async def test_status_in_progress_to_completed(db_session):
+async def test_dine_in_cannot_complete_without_payment(db_session):
     item = await _menu_item(db_session)
     order = await _order(db_session, item.id)
     await OrderService(db_session).update_status(order.id, OrderUpdateStatus(status=OrderStatus.IN_PROGRESS))
-    delivered, _ = await OrderService(db_session).update_status(
+    delivered = await OrderService(db_session).update_status(
         order.id, OrderUpdateStatus(status=OrderStatus.DELIVERED)
     )
     assert delivered.status == OrderStatus.DELIVERED
-    completed, _ = await OrderService(db_session).update_status(
-        order.id, OrderUpdateStatus(status=OrderStatus.COMPLETED)
-    )
-    assert completed.status == OrderStatus.COMPLETED
+    with pytest.raises(AppException) as exc:
+        await OrderService(db_session).update_status(
+            order.id, OrderUpdateStatus(status=OrderStatus.COMPLETED)
+        )
+    assert exc.value.code == "table_pay_required"
 
 
 async def test_status_illegal_transition_raises_409(db_session):
@@ -255,9 +255,8 @@ async def test_status_illegal_transition_raises_409(db_session):
 async def test_status_completed_is_terminal(db_session):
     item = await _menu_item(db_session)
     order = await _order(db_session, item.id)
-    await OrderService(db_session).update_status(order.id, OrderUpdateStatus(status=OrderStatus.IN_PROGRESS))
-    await OrderService(db_session).update_status(order.id, OrderUpdateStatus(status=OrderStatus.DELIVERED))
-    await OrderService(db_session).update_status(order.id, OrderUpdateStatus(status=OrderStatus.COMPLETED))
+    await _open_shift(db_session)
+    await TableService(db_session).pay_table(order.table_id, payment_method="cash")
     with pytest.raises(AppException) as exc:
         await OrderService(db_session).update_status(
             order.id, OrderUpdateStatus(status=OrderStatus.PENDING)

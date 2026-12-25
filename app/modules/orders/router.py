@@ -5,10 +5,18 @@ from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.locale import preferred_locale_from_accept_language
 from app.core.exceptions import AppException
+from app.core.locale import preferred_locale_from_accept_language
 from app.core.permissions import Permission
-from app.core.security import require_approved_user, require_permission, require_roles
+from app.core.security import (
+    require_any_permission,
+    require_approved_user,
+    require_permission,
+    require_roles,
+)
+from app.modules.cashier.schemas import PaymentRead
+from app.modules.cashier.service import CashierService
+from app.modules.orders.models import OrderFlow, OrderStatus
 from app.modules.orders.schemas import (
     OrderCreate,
     OrderFormDefaults,
@@ -21,14 +29,21 @@ from app.modules.orders.schemas import (
     OrderUpdateItems,
     OrderUpdateStatus,
 )
-from app.modules.cashier.router import _payment_to_read
-from app.modules.cashier.schemas import PaymentRead
-from app.modules.cashier.service import CashierService
-from app.modules.orders.models import OrderFlow, OrderStatus
 from app.modules.orders.service import OrderService
 from app.modules.orders.shop_settings_service import ShopSettingsService
+from app.modules.rbac.service import RBACService
 
 router = APIRouter(prefix="/orders", tags=["Orders"])
+
+# Everyone who works with orders needs to read them, whichever part they handle.
+_orders_read = Depends(
+    require_any_permission(
+        Permission.ORDERS_VIEW,
+        Permission.ORDERS_EDIT,
+        Permission.ORDERS_START,
+        Permission.TABLES_PAY,
+    )
+)
 
 
 @router.get("/defaults", response_model=OrderFormDefaults)
@@ -61,11 +76,9 @@ async def create_order(
     payload: OrderCreate,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user=Depends(require_approved_user),
+    current_user=Depends(require_permission(Permission.ORDERS_EDIT)),
 ) -> OrderRead:
     if payload.payment_method is not None:
-        from app.modules.rbac.service import RBACService  # noqa: PLC0415
-
         user_perms = await RBACService(db).get_role_permissions(current_user.role)
         if Permission.TABLES_PAY not in user_perms:
             raise AppException(403, "Insufficient permissions.", "insufficient_permissions")
@@ -75,7 +88,7 @@ async def create_order(
     return OrderRead.model_validate(order)
 
 
-@router.get("", response_model=OrderListResponse)
+@router.get("", response_model=OrderListResponse, dependencies=[_orders_read])
 async def list_orders(
     order_status: list[OrderStatus] | None = Query(default=None, alias="status"),
     table_id: uuid.UUID | None = Query(default=None),
@@ -85,7 +98,6 @@ async def list_orders(
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
-    _=Depends(require_approved_user),
 ) -> OrderListResponse:
     service = OrderService(db)
     total, orders = await service.list_orders(
@@ -103,11 +115,10 @@ async def list_orders(
     )
 
 
-@router.get("/{order_id}", response_model=OrderRead)
+@router.get("/{order_id}", response_model=OrderRead, dependencies=[_orders_read])
 async def get_order(
     order_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    _=Depends(require_approved_user),
 ) -> OrderRead:
     service = OrderService(db)
     order = await service.get_order(order_id)
@@ -146,7 +157,7 @@ async def get_order_payment(
             code="order_not_paid",
         )
     payment = await CashierService(db).get_payment_for_order(order_id)
-    return _payment_to_read(payment)
+    return PaymentRead.model_validate(payment)
 
 
 @router.patch("/{order_id}/status", response_model=OrderRead)
@@ -156,16 +167,14 @@ async def update_order_status(
     db: AsyncSession = Depends(get_db),
     current_user=Depends(require_approved_user),
 ) -> OrderRead:
-    from app.modules.rbac.service import RBACService  # noqa: PLC0415
-
     user_perms = await RBACService(db).get_role_permissions(current_user.role)
-    # Starting an order (PENDING → IN_PROGRESS) requires orders.start (kitchen)
-    if payload.status == OrderStatus.IN_PROGRESS:
-        if Permission.ORDERS_START not in user_perms:
-            raise AppException(403, "Insufficient permissions.", "insufficient_permissions")
-    else:
-        if Permission.ORDERS_EDIT not in user_perms:
-            raise AppException(403, "Insufficient permissions.", "insufficient_permissions")
+    # The kitchen (orders.start) starts orders and reports them ready; the rest needs orders.edit.
+    allowed_by = {
+        OrderStatus.IN_PROGRESS: {Permission.ORDERS_START},
+        OrderStatus.DELIVERED: {Permission.ORDERS_START, Permission.ORDERS_EDIT},
+    }.get(payload.status, {Permission.ORDERS_EDIT})
+    if allowed_by.isdisjoint(user_perms):
+        raise AppException(403, "Insufficient permissions.", "insufficient_permissions")
 
     service = OrderService(db)
 
@@ -180,9 +189,8 @@ async def update_order_status(
                 code="completed_cancel_superadmin_only",
             )
 
-    order, warnings = await service.update_status(order_id, payload)
-    read = OrderRead.model_validate(order)
-    return read.model_copy(update={"deduction_warnings": warnings})
+    order = await service.update_status(order_id, payload)
+    return OrderRead.model_validate(order)
 
 
 @router.patch("/{order_id}/serve-item", response_model=OrderRead)
@@ -194,9 +202,8 @@ async def serve_order_item(
 ) -> OrderRead:
     """Mark a specific item as served. Transitions to DELIVERED when all items are served."""
     service = OrderService(db)
-    order, warnings = await service.serve_item(order_id, payload, served_by=current_user.full_name)
-    read = OrderRead.model_validate(order)
-    return read.model_copy(update={"deduction_warnings": warnings})
+    order = await service.serve_item(order_id, payload, served_by=current_user.full_name)
+    return OrderRead.model_validate(order)
 
 
 @router.patch(

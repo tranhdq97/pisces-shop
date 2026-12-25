@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.permissions import Permission
-from app.core.security import require_permission, require_roles
+from app.core.security import require_any_permission, require_permission, require_roles
 from app.modules.cashier.models import CashierShiftStatus
 from app.modules.cashier.schemas import (
     CashierShiftDetail,
@@ -25,25 +25,6 @@ router = APIRouter(prefix="/cashier", tags=["Cashier"])
 
 _cashier_view = Depends(require_permission(Permission.CASHIER_VIEW))
 _cashier_manage = Depends(require_permission(Permission.CASHIER_MANAGE))
-
-
-def _payment_to_read(p) -> PaymentRead:
-    return PaymentRead(
-        id=p.id,
-        shift_id=p.shift_id,
-        table_id=p.table_id,
-        table_name=p.table_name,
-        order_ids=[uuid.UUID(x) if isinstance(x, str) else x for x in p.order_ids],
-        subtotal=p.subtotal,
-        discount_type=p.discount_type,
-        discount_value=p.discount_value,
-        discount_amount=p.discount_amount,
-        total_amount=p.total_amount,
-        payment_method=p.payment_method,
-        cash_amount=p.cash_amount,
-        transfer_amount=p.transfer_amount,
-        created_at=p.created_at,
-    )
 
 
 def _shift_to_read(
@@ -65,11 +46,16 @@ def _shift_to_read(
         opened_by_name=names.get(shift.created_by_id) if shift.created_by_id else None,
         closed_by_name=names.get(shift.closed_by_id) if shift.closed_by_id else None,
         summary=summary,
-        recent_payments=[_payment_to_read(p) for p in payments[:20]],
+        recent_payments=[PaymentRead.model_validate(p) for p in payments[:20]],
     )
 
 
-@router.get("/shift/current", response_model=CashierShiftRead | None, dependencies=[_cashier_view])
+@router.get(
+    "/shift/current",
+    response_model=CashierShiftRead | None,
+    # Whoever takes payments has to know whether a shift is open.
+    dependencies=[Depends(require_any_permission(Permission.CASHIER_VIEW, Permission.TABLES_PAY))],
+)
 async def get_current_shift(
     db: AsyncSession = Depends(get_db),
 ) -> CashierShiftRead | None:
@@ -77,9 +63,9 @@ async def get_current_shift(
     shift = await service.get_open_shift()
     if shift is None:
         return None
-    payments = await service.list_shift_payments(shift.id, limit=500)
+    payments = await service.list_shift_payments(shift.id)
     summary = service.build_summary(shift, payments)
-    names = await service._user_names(
+    names = await service.user_names(
         {x for x in (shift.created_by_id, shift.closed_by_id) if x}
     )
     return _shift_to_read(shift, summary, payments, names)
@@ -127,13 +113,13 @@ async def get_shift_detail(
 ) -> CashierShiftDetail:
     service = CashierService(db)
     shift = await service.get_shift(shift_id)
-    payments = await service.list_shift_payments(shift_id, limit=500)
+    payments = await service.list_shift_payments(shift_id)
     summary = service.summary_from_shift(shift, payments)
-    names = await service._user_names(
+    names = await service.user_names(
         {x for x in (shift.created_by_id, shift.closed_by_id) if x}
     )
     base = _shift_to_read(shift, summary, payments, names)
-    return CashierShiftDetail(**base.model_dump(), payments=[_payment_to_read(p) for p in payments])
+    return CashierShiftDetail(**base.model_dump(), payments=[PaymentRead.model_validate(p) for p in payments])
 
 
 @router.post("/shift/open", response_model=CashierShiftRead, dependencies=[_cashier_manage])
@@ -144,7 +130,7 @@ async def open_shift(
     service = CashierService(db)
     shift = await service.open_shift(payload)
     summary = service.build_summary(shift, [])
-    names = await service._user_names({shift.created_by_id} if shift.created_by_id else set())
+    names = await service.user_names({shift.created_by_id} if shift.created_by_id else set())
     return _shift_to_read(shift, summary, [], names)
 
 
@@ -155,9 +141,9 @@ async def close_shift(
 ) -> CashierShiftRead:
     service = CashierService(db)
     shift = await service.close_shift(payload)
-    payments = await service.list_shift_payments(shift.id, limit=500)
+    payments = await service.list_shift_payments(shift.id)
     summary = service.summary_from_shift(shift, payments)
-    names = await service._user_names(
+    names = await service.user_names(
         {x for x in (shift.created_by_id, shift.closed_by_id) if x}
     )
     return _shift_to_read(shift, summary, payments, names)
@@ -179,7 +165,7 @@ async def update_payment(
         payment_method=payload.payment_method.value,
         cash_amount=payload.cash_amount,
     )
-    return _payment_to_read(payment)
+    return PaymentRead.model_validate(payment)
 
 
 @router.get("/shift/{shift_id}/payments", response_model=list[PaymentRead], dependencies=[_cashier_view])
@@ -190,5 +176,5 @@ async def list_payments(
 ) -> list[PaymentRead]:
     service = CashierService(db)
     await service.get_shift(shift_id)
-    payments = await service.list_shift_payments(shift_id, limit=limit)
-    return [_payment_to_read(p) for p in payments]
+    payments = await service.list_shift_payments(shift_id)
+    return [PaymentRead.model_validate(p) for p in payments[:limit]]

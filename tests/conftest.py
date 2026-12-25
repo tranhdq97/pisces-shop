@@ -4,21 +4,18 @@ Uses a SAVEPOINT-based isolation pattern:
 - One async engine per session pointing at pisces_test
 - create_all / drop_all wrapping the entire session
 - Each test runs inside a rolled-back outer transaction (never reaches the DB)
-- SAVEPOINTs absorb the service-layer commit() calls via an event listener
+- A SAVEPOINT absorbs the service-layer commit() calls
 
 Override credentials with TEST_DATABASE_URL. Default matches docker-compose (postgres/postgres, pisces_test).
 """
 import asyncio
 import os
-import uuid
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
-    async_sessionmaker,
     create_async_engine,
 )
 from sqlalchemy.pool import NullPool
@@ -76,19 +73,16 @@ async def test_engine():
 async def db_session(test_engine):
     """
     Each test sees a fresh DB state because the outer transaction is rolled back.
-    The event listener re-opens a SAVEPOINT every time the service layer
-    calls session.commit(), keeping all writes visible within the session
-    while never touching the real DB.
+    The session works inside a SAVEPOINT of that transaction, so commits made by
+    the code under test stay visible to the test but never reach the DB.
     """
     connection = await test_engine.connect()
     trans = await connection.begin()
-    session = AsyncSession(bind=connection, expire_on_commit=False)
-    await connection.begin_nested()  # initial SAVEPOINT
-
-    @event.listens_for(session.sync_session, "after_transaction_end")
-    def _restart_savepoint(sess, transaction):
-        if transaction.nested and not transaction._parent.nested:
-            sess.begin_nested()
+    session = AsyncSession(
+        bind=connection,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
 
     yield session
 

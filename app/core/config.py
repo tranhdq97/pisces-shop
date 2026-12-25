@@ -6,6 +6,8 @@ class Settings(BaseSettings):
     APP_NAME: str = "Pisces F&B Management"
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = False
+    # Business day boundaries (reports, order filters, SOP checklists). IANA name.
+    SHOP_TIMEZONE: str = "Asia/Ho_Chi_Minh"
 
     # Database
     DATABASE_URL: str

@@ -14,23 +14,22 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
+# Import all models so their metadata is registered on Base before autogenerate.
+import app.modules.about.models  # noqa: F401
+import app.modules.auth.models  # noqa: F401
+import app.modules.cashier.models  # noqa: F401
+import app.modules.financials.models  # noqa: F401
+import app.modules.inventory.models  # noqa: F401
+import app.modules.menu.models  # noqa: F401
+import app.modules.orders.models  # noqa: F401
+import app.modules.payroll.models  # noqa: F401
+import app.modules.rbac.models  # noqa: F401
+import app.modules.recipes.models  # noqa: F401
+import app.modules.sop.models  # noqa: F401
+import app.modules.suppliers.models  # noqa: F401
+import app.modules.tables.models  # noqa: F401
 from app.core.base_model import Base
 from app.core.config import settings
-
-# Import all models so their metadata is registered on Base before autogenerate.
-import app.modules.auth.models  # noqa: F401
-import app.modules.orders.models  # noqa: F401
-import app.modules.menu.models  # noqa: F401
-import app.modules.sop.models  # noqa: F401
-import app.modules.rbac.models  # noqa: F401
-import app.modules.tables.models  # noqa: F401
-import app.modules.inventory.models  # noqa: F401
-import app.modules.payroll.models  # noqa: F401
-import app.modules.recipes.models  # noqa: F401
-import app.modules.financials.models  # noqa: F401
-import app.modules.suppliers.models  # noqa: F401
-import app.modules.about.models  # noqa: F401
-import app.modules.cashier.models  # noqa: F401
 
 config = context.config
 config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)

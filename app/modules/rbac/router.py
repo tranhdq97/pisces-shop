@@ -38,12 +38,8 @@ async def list_assignable_roles(db: AsyncSession = Depends(get_db)) -> list[str]
 @router.get("", response_model=list[RoleRead], dependencies=[_roles_manage])
 async def list_roles(db: AsyncSession = Depends(get_db)) -> list[RoleRead]:
     svc = RBACService(db)
-    roles = await svc.list_roles()
-    result = []
-    for role in roles:
-        perms = await svc.get_role_permissions(role.name)
-        result.append(_role_to_read(role, perms))
-    return result
+    permissions = await svc.permissions_by_role()
+    return [_role_to_read(role, permissions.get(role.name, [])) for role in await svc.list_roles()]
 
 
 @router.post(

@@ -1,21 +1,22 @@
 import uuid
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 
 from sqlalchemy import and_, or_, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.enums import UserRole
 from app.core.exceptions import AppException
+from app.core.patch import changed_fields
+from app.core.shop_time import shop_today
 from app.modules.auth.models import User
 from app.modules.payroll.models import AdjustmentType
 from app.modules.payroll.schemas import PayrollAdjustmentCreate
 from app.modules.payroll.service import PayrollService
 from app.modules.sop.models import SOPCategory, SOPCompletion, SOPTask, SOPViolationReport
-from app.modules.sop.seed_data import SOP_MASTER_CATEGORY_NAME, SOP_MASTER_TASKS
 from app.modules.sop.schemas import (
     SOPCategoryCreate,
-    SOPCategoryRead,
     SOPCategoryUpdate,
     SOPChecklistRead,
     SOPTaskBriefForViolation,
@@ -25,6 +26,7 @@ from app.modules.sop.schemas import (
     SOPViolationCreate,
     SOPViolationRead,
 )
+from app.modules.sop.seed_data import SOP_MASTER_CATEGORY_NAME, SOP_MASTER_TASKS
 
 
 def all_user_role_values() -> list[str]:
@@ -128,7 +130,7 @@ class SOPService:
         cat = result.scalar_one_or_none()
         if cat is None:
             raise AppException(status_code=404, detail="Category not found.", code="sop_cat_not_found")
-        for field, value in payload.model_dump(exclude_none=True).items():
+        for field, value in changed_fields(payload).items():
             setattr(cat, field, value)
         await self._db.flush()
         await self._db.refresh(cat)
@@ -156,7 +158,7 @@ class SOPService:
         task = result.scalar_one_or_none()
         if task is None:
             raise AppException(status_code=404, detail="SOP task not found.", code="sop_task_not_found")
-        for field, value in payload.model_dump(exclude_none=True).items():
+        for field, value in changed_fields(payload, nullable={"description", "due_time"}).items():
             setattr(task, field, value)
         await self._db.flush()
         await self._db.refresh(task)
@@ -236,25 +238,18 @@ class SOPService:
         if result.scalar_one_or_none() is None:
             raise AppException(status_code=404, detail="SOP task not found.", code="sop_task_not_found")
 
-        existing = await self._db.execute(
-            select(SOPCompletion).where(
-                and_(
-                    SOPCompletion.task_id == task_id,
-                    SOPCompletion.completed_by == user_id,
-                    SOPCompletion.completion_date == for_date,
-                )
+        # A double tap (or two devices) is one completion: the unique constraint absorbs the second.
+        await self._db.execute(
+            insert(SOPCompletion)
+            .values(
+                task_id=task_id,
+                completed_by=user_id,
+                completion_date=for_date,
+                created_by_id=user_id,
+                updated_by_id=user_id,
             )
+            .on_conflict_do_nothing(constraint="uq_sop_completion_per_day")
         )
-        if existing.scalar_one_or_none() is not None:
-            return
-
-        completion = SOPCompletion(
-            task_id=task_id,
-            completed_by=user_id,
-            completion_date=for_date,
-        )
-        self._db.add(completion)
-        await self._db.flush()
 
     async def reset_task(self, task_id: uuid.UUID, user_id: uuid.UUID, for_date: date) -> None:
         result = await self._db.execute(select(SOPTask).where(SOPTask.id == task_id))
@@ -316,18 +311,17 @@ class SOPService:
                 )
             )
         rows = list((await self._db.execute(q)).scalars().all())
-        out: list[SOPViolationRead] = []
-        for v in rows:
-            out.append(await self._violation_as_read(v))
-        return out
+        return await self._violations_as_read(rows)
 
-    async def _violation_as_read(self, v: SOPViolationReport) -> SOPViolationRead:
+    async def _violations_as_read(self, rows: list[SOPViolationReport]) -> list[SOPViolationRead]:
+        people = {uid for v in rows for uid in (v.reported_by, v.subject_user_id, v.reviewed_by) if uid}
+        names = await self._user_names(people)
+        return [self._violation_as_read(v, names) for v in rows]
+
+    @staticmethod
+    def _violation_as_read(v: SOPViolationReport, names: dict[uuid.UUID, str]) -> SOPViolationRead:
         task = v.task
         cat_name = task.category.name if task.category else ""
-        ids = {v.reported_by, v.subject_user_id}
-        if v.reviewed_by:
-            ids.add(v.reviewed_by)
-        names = await self._user_names(ids)
         return SOPViolationRead(
             id=v.id,
             task_id=v.task_id,
@@ -371,7 +365,7 @@ class SOPService:
             if payload.penalty_amount is not None
             else float(task.penalty_amount or 0)
         )
-        incident = payload.incident_date or date.today()
+        incident = payload.incident_date or shop_today()
 
         report = SOPViolationReport(
             task_id=payload.task_id,
@@ -384,14 +378,30 @@ class SOPService:
         )
         self._db.add(report)
         await self._db.flush()
-        await self._db.refresh(report)
-        loaded = await self._db.execute(
+        return await self._read_violation(report.id)
+
+    async def _get_violation(self, report_id: uuid.UUID, *, lock: bool = False) -> SOPViolationReport:
+        query = (
             select(SOPViolationReport)
             .options(selectinload(SOPViolationReport.task).selectinload(SOPTask.category))
-            .where(SOPViolationReport.id == report.id)
+            .where(SOPViolationReport.id == report_id)
+            .execution_options(populate_existing=True)
         )
-        v = loaded.scalar_one()
-        return await self._violation_as_read(v)
+        result = await self._db.execute(query.with_for_update() if lock else query)
+        report = result.scalar_one_or_none()
+        if report is None:
+            raise AppException(status_code=404, detail="Report not found.", code="sop_violation_not_found")
+        return report
+
+    async def _read_violation(self, report_id: uuid.UUID) -> SOPViolationRead:
+        return (await self._violations_as_read([await self._get_violation(report_id)]))[0]
+
+    async def _get_pending_violation(self, report_id: uuid.UUID) -> SOPViolationReport:
+        """Locked, so two managers cannot both accept it and deduct twice."""
+        report = await self._get_violation(report_id, lock=True)
+        if report.status != "pending":
+            raise AppException(status_code=409, detail="Report already reviewed.", code="sop_violation_already_reviewed")
+        return report
 
     async def accept_violation_report(
         self,
@@ -399,16 +409,7 @@ class SOPService:
         reviewer_id: uuid.UUID,
         reviewer_display: str | None,
     ) -> SOPViolationRead:
-        loaded = await self._db.execute(
-            select(SOPViolationReport)
-            .options(selectinload(SOPViolationReport.task).selectinload(SOPTask.category))
-            .where(SOPViolationReport.id == report_id)
-        )
-        v = loaded.scalar_one_or_none()
-        if v is None:
-            raise AppException(status_code=404, detail="Report not found.", code="sop_violation_not_found")
-        if v.status != "pending":
-            raise AppException(status_code=409, detail="Report already reviewed.", code="sop_violation_already_reviewed")
+        v = await self._get_pending_violation(report_id)
 
         adj_id: uuid.UUID | None = None
         if float(v.penalty_amount or 0) > 0:
@@ -434,39 +435,20 @@ class SOPService:
 
         v.status = "accepted"
         v.reviewed_by = reviewer_id
-        v.reviewed_at = datetime.now(timezone.utc)
+        v.reviewed_at = datetime.now(UTC)
         v.payroll_adjustment_id = adj_id
         await self._db.flush()
-        reloaded = await self._db.execute(
-            select(SOPViolationReport)
-            .options(selectinload(SOPViolationReport.task).selectinload(SOPTask.category))
-            .where(SOPViolationReport.id == report_id)
-        )
-        return await self._violation_as_read(reloaded.scalar_one())
+        return await self._read_violation(report_id)
 
     async def reject_violation_report(
         self,
         report_id: uuid.UUID,
         reviewer_id: uuid.UUID,
     ) -> SOPViolationRead:
-        loaded = await self._db.execute(
-            select(SOPViolationReport)
-            .options(selectinload(SOPViolationReport.task).selectinload(SOPTask.category))
-            .where(SOPViolationReport.id == report_id)
-        )
-        v = loaded.scalar_one_or_none()
-        if v is None:
-            raise AppException(status_code=404, detail="Report not found.", code="sop_violation_not_found")
-        if v.status != "pending":
-            raise AppException(status_code=409, detail="Report already reviewed.", code="sop_violation_already_reviewed")
+        v = await self._get_pending_violation(report_id)
 
         v.status = "rejected"
         v.reviewed_by = reviewer_id
-        v.reviewed_at = datetime.now(timezone.utc)
+        v.reviewed_at = datetime.now(UTC)
         await self._db.flush()
-        reloaded = await self._db.execute(
-            select(SOPViolationReport)
-            .options(selectinload(SOPViolationReport.task).selectinload(SOPTask.category))
-            .where(SOPViolationReport.id == report_id)
-        )
-        return await self._violation_as_read(reloaded.scalar_one())
+        return await self._read_violation(report_id)

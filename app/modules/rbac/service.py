@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from collections import defaultdict
+
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.enums import UserRole
 from app.core.exceptions import AppException
 from app.core.permissions import ALL_PERMISSIONS, DEFAULT_ROLE_PERMISSIONS
 from app.modules.rbac.models import Role, RolePermission
@@ -20,6 +23,13 @@ class RBACService:
             select(RolePermission.permission).where(RolePermission.role_name == role_name)
         )
         return list(result.scalars().all())
+
+    async def permissions_by_role(self) -> dict[str, list[str]]:
+        result = await self._db.execute(select(RolePermission.role_name, RolePermission.permission))
+        by_role: dict[str, list[str]] = defaultdict(list)
+        for role_name, permission in result:
+            by_role[role_name].append(permission)
+        return by_role
 
     # ── Roles CRUD ───────────────────────────────────────────────────────────────
 
@@ -61,6 +71,12 @@ class RBACService:
 
     async def assign_permissions(self, role_name: str, payload: AssignPermissionsPayload) -> Role:
         role = await self.get_role(role_name)
+        if role_name == UserRole.SUPERADMIN:
+            raise AppException(
+                status_code=409,
+                detail="The superadmin role always has every permission.",
+                code="superadmin_permissions_locked",
+            )
         invalid = [p for p in payload.permissions if p not in ALL_PERMISSIONS]
         if invalid:
             raise AppException(status_code=422, detail=f"Unknown permissions: {invalid}", code="unknown_permissions")
@@ -83,20 +99,23 @@ class RBACService:
     # ── Seeding ──────────────────────────────────────────────────────────────────
 
     async def seed_defaults(self) -> None:
-        """Idempotent: create/update default roles and add any missing permissions."""
-        for role_name, perms in DEFAULT_ROLE_PERMISSIONS.items():
-            existing = await self._db.execute(select(Role).where(Role.name == role_name))
-            if existing.scalar_one_or_none() is None:
-                role = Role(name=role_name, is_system=True)
-                self._db.add(role)
-                await self._db.flush()
+        """Create missing built-in roles with their default permissions.
 
-            # Add any permissions that are missing (idempotent / handles new perms)
-            existing_perms_result = await self._db.execute(
-                select(RolePermission.permission).where(RolePermission.role_name == role_name)
-            )
-            existing_perms = set(existing_perms_result.scalars().all())
-            for perm in perms:
-                if perm not in existing_perms:
-                    self._db.add(RolePermission(role_name=role_name, permission=perm))
-            await self._db.flush()
+        Existing roles are left alone, so permissions removed in the UI stay removed after a
+        restart. Superadmin is the exception: it always gets every permission. To give a new
+        permission to other existing roles, add it in a migration.
+        """
+        existing_roles = set((await self._db.execute(select(Role.name))).scalars().all())
+        for role_name, permissions in DEFAULT_ROLE_PERMISSIONS.items():
+            is_new = role_name not in existing_roles
+            if is_new:
+                self._db.add(Role(name=role_name, is_system=True))
+                await self._db.flush()
+            if is_new or role_name == UserRole.SUPERADMIN:
+                granted = set(await self.get_role_permissions(role_name))
+                self._db.add_all(
+                    RolePermission(role_name=role_name, permission=permission)
+                    for permission in permissions
+                    if permission not in granted
+                )
+        await self._db.flush()

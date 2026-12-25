@@ -13,7 +13,7 @@ class Role(Base):
     description: Mapped[str | None] = mapped_column(String(200), nullable=True)
     is_system: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
-    permissions: Mapped[list["RolePermission"]] = relationship(
+    permissions: Mapped[list[RolePermission]] = relationship(
         "RolePermission",
         back_populates="role",
         cascade="all, delete-orphan",
@@ -35,4 +35,4 @@ class RolePermission(Base):
     )
     permission: Mapped[str] = mapped_column(String(50), nullable=False)
 
-    role: Mapped["Role"] = relationship("Role", back_populates="permissions")
+    role: Mapped[Role] = relationship("Role", back_populates="permissions")

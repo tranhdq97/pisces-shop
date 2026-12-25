@@ -1,9 +1,13 @@
 import uuid
+from decimal import Decimal
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppException
+from app.core.patch import changed_fields
+from app.modules.cashier.service import CashierService
+from app.modules.orders.models import Order, OrderStatus
 from app.modules.tables.models import Table
 from app.modules.tables.schemas import TableCreate, TableUpdate
 
@@ -30,8 +34,6 @@ class TableService:
         return list(result.scalars().all())
 
     async def list_tables_with_status(self) -> list[dict]:
-        from app.modules.orders.models import Order, OrderStatus
-
         tables = await self.list_tables()
 
         active_statuses = [OrderStatus.PENDING, OrderStatus.IN_PROGRESS, OrderStatus.DELIVERED]
@@ -84,7 +86,7 @@ class TableService:
             existing = await self._db.execute(select(Table).where(Table.name == payload.name))
             if existing.scalar_one_or_none():
                 raise AppException(status_code=409, detail="Table name already exists.", code="table_name_exists")
-        for field, value in payload.model_dump(exclude_none=True).items():
+        for field, value in changed_fields(payload).items():
             setattr(table, field, value)
         await self._db.flush()
         await self._db.refresh(table)
@@ -98,11 +100,9 @@ class TableService:
         cash_amount=None,
         discount_type: str | None = None,
         discount_value=None,
+        expected_total: Decimal | None = None,
     ):
         """Mark billable orders paid, record payment on open shift, set table to needs_clearing."""
-        from app.modules.cashier.service import CashierService
-        from app.modules.orders.models import Order, OrderStatus
-
         table = await self.get_table(table_id)
         if not table.is_active:
             raise AppException(status_code=409, detail="Table is not active.", code="table_not_active")
@@ -113,6 +113,10 @@ class TableService:
                 Order.table_id == table_id,
                 Order.status.in_(billable_statuses),
             )
+            .order_by(Order.created_at)
+            # A second cashier paying the same table waits here, then finds nothing left to bill.
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         orders = list(orders_result.scalars().all())
 
@@ -127,15 +131,16 @@ class TableService:
         if bill_discount_type == "pct":
             bill_discount_type = "percent"
 
-        payment = await cashier.record_table_payment(
+        payment = await cashier.record_payment(
             shift=shift,
             table_id=table_id,
             table_name=table.name,
             orders=orders,
             payment_method=payment_method,
             cash_amount=cash_amount,
-            discount_type=bill_discount_type,
-            discount_value=discount_value,
+            bill_discount_type=bill_discount_type,
+            bill_discount_value=discount_value,
+            expected_total=expected_total,
         )
 
         for order in orders:
@@ -154,8 +159,6 @@ class TableService:
         return table
 
     async def delete_table(self, table_id: uuid.UUID) -> None:
-        from app.modules.orders.models import Order  # avoid circular import at module level
-
         table = await self.get_table(table_id)
         order_result = await self._db.execute(
             select(Order).where(Order.table_id == table_id).limit(1)

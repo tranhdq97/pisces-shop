@@ -1,5 +1,5 @@
 """Order money totals from line `details` and optional order-level discount."""
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import ROUND_HALF_UP, Decimal
 
 from app.core.exceptions import AppException
 

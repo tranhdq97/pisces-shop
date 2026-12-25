@@ -1,8 +1,8 @@
 """API integration tests for /sop endpoints."""
 import uuid
-from datetime import date
 
 from app.core.enums import UserRole
+from app.core.shop_time import shop_today
 from app.modules.sop.schemas import SOPCategoryCreate, SOPTaskCreate
 from app.modules.sop.service import SOPService
 
@@ -69,7 +69,7 @@ async def test_create_sop_task_as_manager(client, manager_token, db_session):
 
 async def test_get_checklist_returns_200(client, waiter_token):
     r = await client.get(
-        f"/api/v1/sop/checklist?for_date={date.today()}",
+        f"/api/v1/sop/checklist?for_date={shop_today()}",
         headers={"Authorization": f"Bearer {waiter_token}"},
     )
     assert r.status_code == 200
@@ -129,7 +129,7 @@ async def test_pending_user_can_reset_completed_task(
     cat = await _category(db_session)
     task = await _task(db_session, cat.id)
     await SOPService(db_session).complete_task(
-        task.id, pending_waiter_user.id, date.today()
+        task.id, pending_waiter_user.id, shop_today()
     )
     r = await client.delete(
         f"/api/v1/sop/tasks/{task.id}/complete",
@@ -154,7 +154,7 @@ async def test_create_violation_and_manager_accept(
             "task_id": str(task.id),
             "subject_user_id": str(admin_user.id),
             "note": "Unit test breach",
-            "incident_date": str(date.today()),
+            "incident_date": str(shop_today()),
         },
         headers={"Authorization": f"Bearer {waiter_token}"},
     )

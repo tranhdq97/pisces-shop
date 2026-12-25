@@ -6,7 +6,6 @@ from app.modules.menu.schemas import CategoryCreate, MenuItemCreate
 from app.modules.menu.service import MenuService
 from app.modules.orders.models import Order, OrderStatus
 
-
 # ---------------------------------------------------------------------------
 # Order DELETE
 # ---------------------------------------------------------------------------

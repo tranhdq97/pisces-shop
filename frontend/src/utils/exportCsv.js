@@ -7,7 +7,9 @@
 export function exportCsv(filename, rows, columns) {
   const escape = (val) => {
     if (val === null || val === undefined) return ''
-    return `"${String(val).replace(/"/g, '""')}"`
+    // Text such as "=1+1" would run as a formula in Excel; a leading apostrophe keeps it text.
+    const text = typeof val === 'string' && /^[=+\-@\t\r]/.test(val) && Number.isNaN(Number(val)) ? `'${val}` : String(val)
+    return `"${text.replace(/"/g, '""')}"`
   }
   const header = columns.map((c) => escape(c.label)).join(',')
   const body = rows.map((r) =>

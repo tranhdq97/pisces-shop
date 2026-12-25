@@ -1,9 +1,8 @@
 import uuid
 from datetime import datetime
+from typing import Self
 
 from pydantic import BaseModel, EmailStr, Field, model_validator
-
-from typing import Self
 
 from app.core.enums import PriceTier, UserRole
 

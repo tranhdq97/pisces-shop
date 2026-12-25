@@ -8,6 +8,8 @@ export const login = (email, password) => {
   }).then((r) => r.data)
 }
 
+export const logout = () => client.post('/auth/logout')
+
 export const getMe = () => client.get('/auth/me').then((r) => r.data)
 
 export const getPendingUsers = () => client.get('/auth/pending').then((r) => r.data)

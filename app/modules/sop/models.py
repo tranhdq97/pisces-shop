@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, Numeric, String, Text
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -18,7 +18,7 @@ class SOPCategory(Base):
     # Role names that may see this category on the staff checklist; empty [] = nobody (editor still lists it)
     allowed_roles: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
 
-    tasks: Mapped[list["SOPTask"]] = relationship(
+    tasks: Mapped[list[SOPTask]] = relationship(
         "SOPTask", back_populates="category", lazy="selectin", cascade="all, delete-orphan"
     )
 
@@ -43,9 +43,9 @@ class SOPTask(Base):
         nullable=False,
         index=True,
     )
-    category: Mapped["SOPCategory"] = relationship("SOPCategory", back_populates="tasks")
-    completions: Mapped[list["SOPCompletion"]] = relationship("SOPCompletion", back_populates="task")
-    violation_reports: Mapped[list["SOPViolationReport"]] = relationship(
+    category: Mapped[SOPCategory] = relationship("SOPCategory", back_populates="tasks")
+    completions: Mapped[list[SOPCompletion]] = relationship("SOPCompletion", back_populates="task")
+    violation_reports: Mapped[list[SOPViolationReport]] = relationship(
         "SOPViolationReport", back_populates="task", cascade="all, delete-orphan"
     )
 
@@ -57,6 +57,9 @@ class SOPCompletion(Base):
     """
 
     __tablename__ = "sop_completions"
+    __table_args__ = (
+        UniqueConstraint("task_id", "completed_by", "completion_date", name="uq_sop_completion_per_day"),
+    )
 
     task_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -71,7 +74,7 @@ class SOPCompletion(Base):
     )
     completion_date: Mapped[date] = mapped_column(Date, nullable=False)
 
-    task: Mapped["SOPTask"] = relationship("SOPTask", back_populates="completions")
+    task: Mapped[SOPTask] = relationship("SOPTask", back_populates="completions")
 
 
 class SOPViolationReport(Base):
@@ -100,7 +103,9 @@ class SOPViolationReport(Base):
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     penalty_amount: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, server_default="0")
     incident_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
-    status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False, server_default="pending")
+    status: Mapped[str] = mapped_column(
+        String(20), default="pending", nullable=False, server_default="pending", index=True
+    )
     reviewed_by: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),
@@ -113,4 +118,4 @@ class SOPViolationReport(Base):
         nullable=True,
     )
 
-    task: Mapped["SOPTask"] = relationship("SOPTask", back_populates="violation_reports")
+    task: Mapped[SOPTask] = relationship("SOPTask", back_populates="violation_reports")

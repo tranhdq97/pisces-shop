@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 import uuid
-
 from collections import defaultdict
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.exceptions import AppException
 from app.modules.inventory.models import StockEntry, StockItem
+from app.modules.inventory.reporting import procurement_entry_filter
 from app.modules.menu.models import MenuItem
 from app.modules.recipes.models import RecipeItem, RecipeStep
 from app.modules.recipes.schemas import (
@@ -20,6 +20,30 @@ from app.modules.recipes.schemas import (
     RecipeSet,
     RecipeStepRead,
 )
+
+
+async def latest_intake_prices(
+    db: AsyncSession, stock_ids: set[uuid.UUID]
+) -> dict[uuid.UUID, float]:
+    """Most recent purchase price per ingredient.
+
+    Skips entries the system writes when an order reserves or returns stock: those carry the
+    default price, not what the shop paid.
+    """
+    if not stock_ids:
+        return {}
+    rows = await db.execute(
+        select(StockEntry.stock_item_id, StockEntry.unit_price)
+        .where(
+            StockEntry.stock_item_id.in_(stock_ids),
+            StockEntry.unit_price.is_not(None),
+            StockEntry.quantity > 0,
+            procurement_entry_filter(),
+        )
+        .distinct(StockEntry.stock_item_id)
+        .order_by(StockEntry.stock_item_id, StockEntry.created_at.desc())
+    )
+    return {stock_id: float(price) for stock_id, price in rows}
 
 
 async def recipe_unit_costs(
@@ -36,20 +60,7 @@ async def recipe_unit_costs(
         await db.execute(select(RecipeItem).where(RecipeItem.menu_item_id.in_(ids)))
     ).scalars().all()
 
-    stock_ids = {r.stock_item_id for r in rows}
-    last_price: dict[uuid.UUID, float] = {}
-    if stock_ids:
-        price_rows = await db.execute(
-            select(StockEntry.stock_item_id, StockEntry.unit_price)
-            .where(
-                StockEntry.stock_item_id.in_(stock_ids),
-                StockEntry.unit_price.is_not(None),
-                StockEntry.quantity > 0,
-            )
-            .distinct(StockEntry.stock_item_id)
-            .order_by(StockEntry.stock_item_id, StockEntry.created_at.desc())
-        )
-        last_price = {sid: float(price) for sid, price in price_rows}
+    last_price = await latest_intake_prices(db, {r.stock_item_id for r in rows})
 
     by_item: dict[uuid.UUID, list[RecipeItem]] = defaultdict(list)
     for r in rows:
@@ -129,17 +140,23 @@ class RecipeService:
     async def set_recipe(self, menu_item_id: uuid.UUID, payload: RecipeSet) -> RecipeRead:
         await self._get_menu_item(menu_item_id)
 
-        # Validate all stock items exist
-        for ing in payload.ingredients:
-            stock_result = await self._db.execute(select(StockItem).where(StockItem.id == ing.stock_item_id))
-            if stock_result.scalar_one_or_none() is None:
-                raise AppException(status_code=404, detail=f"Stock item {ing.stock_item_id} not found.", code="stock_item_not_found")
+        wanted = [ing.stock_item_id for ing in payload.ingredients]
+        if len(set(wanted)) != len(wanted):
+            raise AppException(
+                status_code=422,
+                detail="Each ingredient can appear only once in a recipe.",
+                code="recipe_duplicate_ingredient",
+            )
+        found = await self._db.execute(select(StockItem.id).where(StockItem.id.in_(wanted)))
+        missing = set(wanted) - set(found.scalars().all())
+        if missing:
+            raise AppException(
+                status_code=404,
+                detail=f"Stock item {missing.pop()} not found.",
+                code="stock_item_not_found",
+            )
 
-        # Replace ingredients
-        existing_ings = await self._db.execute(select(RecipeItem).where(RecipeItem.menu_item_id == menu_item_id))
-        for r in existing_ings.scalars().all():
-            await self._db.delete(r)
-        await self._db.flush()
+        await self._clear_recipe(menu_item_id)
         for ing in payload.ingredients:
             self._db.add(RecipeItem(
                 menu_item_id=menu_item_id,
@@ -150,11 +167,6 @@ class RecipeService:
                 priority=ing.priority,
             ))
 
-        # Replace steps
-        existing_steps = await self._db.execute(select(RecipeStep).where(RecipeStep.menu_item_id == menu_item_id))
-        for s in existing_steps.scalars().all():
-            await self._db.delete(s)
-        await self._db.flush()
         for order, step in enumerate(payload.steps, start=1):
             if step.description.strip():
                 self._db.add(RecipeStep(
@@ -168,11 +180,11 @@ class RecipeService:
 
     async def delete_recipe(self, menu_item_id: uuid.UUID) -> None:
         await self._get_menu_item(menu_item_id)
+        await self._clear_recipe(menu_item_id)
+
+    async def _clear_recipe(self, menu_item_id: uuid.UUID) -> None:
         for model in (RecipeItem, RecipeStep):
-            existing = await self._db.execute(select(model).where(model.menu_item_id == menu_item_id))
-            for r in existing.scalars().all():
-                await self._db.delete(r)
-        await self._db.flush()
+            await self._db.execute(delete(model).where(model.menu_item_id == menu_item_id))
 
     async def list_all_recipes(self) -> list[RecipeRead]:
         """Return all menu items that have at least one recipe ingredient or step."""
@@ -182,7 +194,8 @@ class RecipeService:
             .order_by(RecipeItem.menu_item_id, RecipeItem.created_at)
         )
         step_result = await self._db.execute(
-            select(RecipeStep)
+            select(RecipeStep, MenuItem.name)
+            .join(MenuItem, MenuItem.id == RecipeStep.menu_item_id)
             .order_by(RecipeStep.menu_item_id, RecipeStep.step_order)
         )
 
@@ -198,20 +211,17 @@ class RecipeService:
                 )
             grouped[r.menu_item_id].ingredients.append(_to_read(r))
 
-        for s in step_result.scalars().all():
-            if s.menu_item_id not in grouped:
-                # Step-only recipe — need to load menu item name separately
-                menu_result = await self._db.execute(select(MenuItem).where(MenuItem.id == s.menu_item_id))
-                mi = menu_result.scalar_one_or_none()
-                if mi:
-                    grouped[s.menu_item_id] = RecipeRead(
-                        menu_item_id=s.menu_item_id,
-                        menu_item_name=mi.name,
-                        ingredients=[],
-                        steps=[],
-                    )
-            if s.menu_item_id in grouped:
-                grouped[s.menu_item_id].steps.append(_step_to_read(s))
+        for step, menu_item_name in step_result:
+            recipe = grouped.setdefault(
+                step.menu_item_id,
+                RecipeRead(
+                    menu_item_id=step.menu_item_id,
+                    menu_item_name=menu_item_name,
+                    ingredients=[],
+                    steps=[],
+                ),
+            )
+            recipe.steps.append(_step_to_read(step))
 
         return list(grouped.values())
 
@@ -228,21 +238,11 @@ class RecipeService:
         )
         recipe_items = ing_result.scalars().all()
 
+        prices = await latest_intake_prices(self._db, {ri.stock_item_id for ri in recipe_items})
         cost_lines: list[IngredientCostLine] = []
 
         for ri in recipe_items:
-            price_result = await self._db.execute(
-                select(StockEntry.unit_price)
-                .where(
-                    StockEntry.stock_item_id == ri.stock_item_id,
-                    StockEntry.unit_price.is_not(None),
-                    StockEntry.quantity > 0,
-                )
-                .order_by(StockEntry.created_at.desc())
-                .limit(1)
-            )
-            last_price_row = price_result.scalar_one_or_none()
-            last_unit_price = float(last_price_row) if last_price_row is not None else None
+            last_unit_price = prices.get(ri.stock_item_id)
             recipe_qty = float(ri.quantity)
             line_cost = round(last_unit_price * recipe_qty, 4) if last_unit_price is not None else None
 

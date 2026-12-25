@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Stage 1: build React SPA (served by FastAPI from frontend/dist)
-FROM node:20-alpine AS frontend-build
+FROM node:24-alpine AS frontend-build
 WORKDIR /app/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci

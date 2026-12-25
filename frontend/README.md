@@ -1,16 +1,30 @@
-# React + Vite
+# Pisces Shop — frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+React 19, Vite, Tailwind CSS v4, React Router, TanStack Query. Setup is in the [main README](../README.md).
 
-Currently, two official plugins are available:
+```bash
+npm install
+npm run dev      # http://localhost:5173, forwards /api to http://localhost:8000
+npm run lint
+npm test         # logic, translations and API error codes
+npm run build
+```
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## Where things go
 
-## React Compiler
+| Folder | What belongs there |
+|---|---|
+| `src/pages` | One thin file per route, loaded on demand |
+| `src/features/<page>` | Parts and logic that only one page uses |
+| `src/components` | Shared UI: `Modal`, `FormModal`, `Table`, `Input`, `Button`... |
+| `src/lib` | Shared helpers without UI: money, days, quantities, toasts |
+| `src/api` | One function per endpoint |
+| `src/i18n/locales` | Every text, in `vi.js` and `en.js` |
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Conventions
 
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+- **Days** come from `lib/dates.js`, which uses the shop's timezone. `toISOString()` gives the wrong day before 7 a.m.
+- **Errors:** a failed mutation shows a toast by itself. Pass `onError: noToast` when the form shows the error.
+- **After a change to orders, payments or stock**, call the helpers in `lib/invalidate.js` so every screen refreshes.
+- **Confirmation:** use `useConfirm()`, never `window.confirm`.
+- **Texts:** add each key to both languages. `npm test` fails on missing or unused keys.

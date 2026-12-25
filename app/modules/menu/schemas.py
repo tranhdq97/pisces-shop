@@ -4,7 +4,6 @@ from decimal import Decimal
 
 from pydantic import BaseModel, Field, computed_field
 
-
 # ---------------------------------------------------------------------------
 # Category
 # ---------------------------------------------------------------------------
@@ -44,10 +43,11 @@ class MenuItemCreate(BaseModel):
 
 
 class MenuItemUpdate(BaseModel):
+    category_id: uuid.UUID | None = None
     name: str | None = Field(default=None, min_length=1, max_length=100)
     description: str | None = None
     price: Decimal | None = Field(default=None, gt=0, decimal_places=2)
-    # Send null explicitly to remove the wholesale price; omit to leave unchanged.
+    # Optional fields (description, wholesale price, prep info): null clears, omit leaves unchanged.
     wholesale_price: Decimal | None = Field(default=None, gt=0, decimal_places=2)
     is_available: bool | None = None
     prep_complexity: str | None = Field(default=None, pattern=r'^(easy|medium|hard)$')

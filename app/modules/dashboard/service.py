@@ -1,13 +1,16 @@
-import uuid as _uuid
 from collections import defaultdict
-from datetime import date
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime
 from decimal import Decimal
+from uuid import UUID
 
-from sqlalchemy import select
-from sqlalchemy import func
+from sqlalchemy import Row, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.modules.auth.models import User as UserModel
+from app.core.shop_time import to_shop_time, within_days
+from app.modules.auth.models import User
+from app.modules.cashier.revenue import revenue_by_day
 from app.modules.dashboard.schemas import (
     DailyRevenue,
     DashboardSummary,
@@ -22,9 +25,39 @@ from app.modules.inventory.models import StockEntry
 from app.modules.inventory.reporting import procurement_entry_filter
 from app.modules.menu.models import Category, MenuItem
 from app.modules.orders.models import Order, OrderStatus
-from app.modules.orders.totals import order_total
+from app.modules.orders.totals import Q2, order_subtotal_from_details
 from app.modules.payroll.models import WorkEntry, WorkEntryStatus
-from app.modules.tables.models import Table as TableModel
+from app.modules.tables.models import Table
+
+ZERO = Decimal("0")
+# Orders paid within this gap belong to the same bill, hence the same sitting.
+SESSION_GAP_SECONDS = 30
+
+
+@dataclass
+class _ItemStats:
+    name: str = ""
+    qty: int = 0
+    revenue: Decimal = ZERO
+    cost: Decimal | None = None
+    cost_complete: bool = True
+
+    def to_top_item(self, item_id: str) -> TopItem:
+        return TopItem(
+            item_id=item_id,
+            name=self.name,
+            total_qty=self.qty,
+            total_revenue=self.revenue,
+            total_cost=self.cost.quantize(Q2) if self.cost is not None else None,
+            cost_complete=self.cost_complete,
+        )
+
+
+@dataclass
+class _TableAccumulator:
+    revenue: Decimal = ZERO
+    orders: int = 0
+    session_minutes: list[float] = field(default_factory=list)
 
 
 class DashboardService:
@@ -32,274 +65,156 @@ class DashboardService:
         self._db = db
 
     async def get_summary(self, date_from: date, date_to: date) -> DashboardSummary:
-        # ── Orders created in range (volume / pipeline) ───────────────────────
-        created_result = await self._db.execute(
-            select(Order).where(
-                func.date(Order.created_at) >= date_from,
-                func.date(Order.created_at) <= date_to,
-            )
-        )
-        orders_created = list(created_result.scalars().all())
+        # Volume counts orders opened in the range; money counts orders paid in the range.
+        opened = await self._opened_orders(date_from, date_to)
+        paid = await self._paid_orders(date_from, date_to)
+        items = _item_stats(paid)
+        items_by_qty = sorted(items, key=lambda item_id: items[item_id].qty, reverse=True)
+        tables = _table_stats(paid)
+        session_minutes = [m for t in tables.values() for m in t.session_minutes]
 
-        # ── Orders completed/paid in range (revenue & sales analytics) ────────
-        completed_result = await self._db.execute(
-            select(Order).where(
+        daily = await revenue_by_day(self._db, date_from, date_to)
+        total_revenue = sum(daily.values(), start=ZERO)
+        by_weekday: dict[int, Decimal] = defaultdict(Decimal)
+        for day, amount in daily.items():
+            by_weekday[day.weekday()] += amount
+
+        by_hour: dict[int, int] = defaultdict(int)
+        for order in paid:
+            by_hour[to_shop_time(order.created_at).hour] += 1
+
+        total_orders = sum(row.orders for row in opened)
+        cancelled = sum(row.orders for row in opened if row.status == OrderStatus.CANCELLED)
+        paid_total = sum((order.paid_amount for order in paid), start=ZERO)
+        inventory_cost = await self._inventory_cost(date_from, date_to)
+
+        return DashboardSummary(
+            date_from=date_from,
+            date_to=date_to,
+            total_orders=total_orders,
+            completed_orders=len(paid),
+            cancelled_orders=cancelled,
+            total_revenue=total_revenue.quantize(Q2),
+            average_order_value=(paid_total / len(paid) if paid else ZERO).quantize(Q2),
+            inventory_cost=inventory_cost.quantize(Q2),
+            cancellation_rate=round(cancelled / total_orders * 100, 1) if total_orders else 0.0,
+            food_cost_ratio=(
+                round(float(inventory_cost / total_revenue * 100), 1) if total_revenue > 0 else 0.0
+            ),
+            avg_items_per_order=(
+                round(sum(i.qty for i in items.values()) / len(paid), 1) if paid else 0.0
+            ),
+            avg_table_session_minutes=_average(session_minutes),
+            top_items=[items[item_id].to_top_item(item_id) for item_id in items_by_qty[:10]],
+            top_items_by_category=await self._items_by_category(items, items_by_qty),
+            orders_by_hour=[
+                HourlyOrderCount(hour=hour, order_count=count)
+                for hour, count in sorted(by_hour.items())
+            ],
+            daily_revenue=[
+                DailyRevenue(date=day, revenue=amount.quantize(Q2))
+                for day, amount in sorted(daily.items())
+            ],
+            top_tables=await self._top_tables(tables),
+            revenue_by_dow=[
+                DowRevenue(dow=weekday, revenue=amount.quantize(Q2))
+                for weekday, amount in sorted(by_weekday.items())
+            ],
+            staff_performance=await self._staff_performance(opened, paid, date_from, date_to),
+        )
+
+    # ── Queries ───────────────────────────────────────────────────────────────
+
+    async def _opened_orders(self, date_from: date, date_to: date) -> Sequence[Row]:
+        result = await self._db.execute(
+            select(Order.status, Order.created_by_id, func.count(Order.id).label("orders"))
+            .where(*within_days(Order.created_at, date_from, date_to))
+            .group_by(Order.status, Order.created_by_id)
+        )
+        return result.all()
+
+    async def _paid_orders(self, date_from: date, date_to: date) -> Sequence[Row]:
+        result = await self._db.execute(
+            select(
+                Order.table_id,
+                Order.details,
+                Order.created_by_id,
+                Order.created_at,
+                Order.paid_at,
+                func.coalesce(Order.paid_amount, 0).label("paid_amount"),
+            ).where(
                 Order.status == OrderStatus.COMPLETED,
-                func.date(Order.updated_at) >= date_from,
-                func.date(Order.updated_at) <= date_to,
+                *within_days(Order.paid_at, date_from, date_to),
             )
         )
-        orders_completed = list(completed_result.scalars().all())
+        return result.all()
 
-        total_orders = len(orders_created)
-        cancelled = [o for o in orders_created if o.status == OrderStatus.CANCELLED]
-        completed = orders_completed
-
-        total_revenue = Decimal("0")
-        item_totals: dict[str, dict] = defaultdict(
-            lambda: {"name": "", "qty": 0, "revenue": Decimal("0"), "cost": None, "cost_complete": True}
-        )
-        hour_counts: dict[int, int] = defaultdict(int)
-        total_items_sold = 0
-
-        # Per-day and per-dow breakdowns
-        daily_rev: dict[date, Decimal] = defaultdict(Decimal)
-        dow_rev: dict[int, Decimal] = defaultdict(Decimal)
-
-        # Per-table revenue
-        table_rev: dict[str, dict] = defaultdict(lambda: {"name": "", "revenue": Decimal("0"), "count": 0})
-
-        # Staff tracking
-        staff_orders_all: dict[str, int] = defaultdict(int)
-        staff_revenue: dict[str, Decimal] = defaultdict(Decimal)
-
-        # Track orders taken per staff (created in range, any status)
-        for order in orders_created:
-            if order.created_by_id:
-                staff_orders_all[str(order.created_by_id)] += 1
-
-        for order in completed:
-            order_subtotal = Decimal("0")
-            for line in order.details:
-                order_subtotal += Decimal(str(line.get("subtotal", 0)))
-
-            net_revenue = order_total(
-                order_subtotal, order.discount_type, order.discount_value
-            )
-            total_revenue += net_revenue
-
-            for line in order.details:
-                subtotal = Decimal(str(line.get("subtotal", 0)))
-                if order_subtotal > 0:
-                    line_revenue = subtotal / order_subtotal * net_revenue
-                else:
-                    line_revenue = Decimal("0")
-                key = str(line.get("item_id", ""))
-                item_totals[key]["name"] = line.get("name", "")
-                item_totals[key]["qty"] += line.get("qty", 0)
-                item_totals[key]["revenue"] += line_revenue
-                unit_cost = line.get("unit_cost")
-                if unit_cost is None:
-                    item_totals[key]["cost_complete"] = False
-                else:
-                    line_cost = Decimal(str(unit_cost)) * line.get("qty", 0)
-                    item_totals[key]["cost"] = (item_totals[key]["cost"] or Decimal("0")) + line_cost
-                total_items_sold += line.get("qty", 0)
-
-            if order.created_by_id:
-                staff_revenue[str(order.created_by_id)] += net_revenue
-
-            hour_counts[order.created_at.hour] += 1
-
-            # Daily / DOW revenue — use updated_at (= payment time)
-            pay_date = order.updated_at.date()
-            daily_rev[pay_date] += net_revenue
-            dow_rev[order.updated_at.weekday()] += net_revenue
-
-            # Table revenue
-            if order.table_id:
-                tid = str(order.table_id)
-                table_rev[tid]["revenue"] += net_revenue
-                table_rev[tid]["count"] += 1
-
-        avg = (total_revenue / len(completed)) if completed else Decimal("0")
-
-        # ── KPI: cancellation rate & food cost ratio ──────────────────────────
-        cancellation_rate = (len(cancelled) / total_orders * 100) if total_orders > 0 else 0.0
-        avg_items_per_order = (total_items_sold / len(completed)) if completed else 0.0
-
-        def _top_item(iid: str) -> TopItem:
-            data = item_totals[iid]
-            cost = data["cost"]
-            return TopItem(
-                item_id=iid,
-                name=data["name"],
-                total_qty=data["qty"],
-                total_revenue=data["revenue"],
-                total_cost=cost.quantize(Decimal("0.01")) if cost is not None else None,
-                cost_complete=data["cost_complete"],
-            )
-
-        # ── Top items ─────────────────────────────────────────────────────────
-        top_items = sorted(
-            [_top_item(iid) for iid in item_totals],
-            key=lambda x: x.total_qty,
-            reverse=True,
-        )[:10]
-
-        # ── Group top items by category ───────────────────────────────────────
-        top_items_by_category: list[TopItemsByCategory] = []
-        if item_totals:
-            valid_uuids = []
-            for k in item_totals:
-                try:
-                    valid_uuids.append(_uuid.UUID(k))
-                except ValueError:
-                    pass
-
-            if valid_uuids:
-                rows = await self._db.execute(
-                    select(MenuItem.id, Category.id.label("cat_id"), Category.name.label("cat_name"))
-                    .join(Category, MenuItem.category_id == Category.id)
-                    .where(MenuItem.id.in_(valid_uuids))
-                )
-                item_to_cat: dict[str, tuple[str, str]] = {
-                    str(r.id): (str(r.cat_id), r.cat_name) for r in rows
-                }
-
-                cat_items: dict[str, dict] = {}
-                for item in sorted(item_totals.keys(), key=lambda k: -item_totals[k]["qty"]):
-                    cat_id, cat_name = item_to_cat.get(item, ("other", "Other"))
-                    if cat_id not in cat_items:
-                        cat_items[cat_id] = {"name": cat_name, "items": []}
-                    cat_items[cat_id]["items"].append(_top_item(item))
-
-                top_items_by_category = sorted(
-                    [
-                        TopItemsByCategory(
-                            category_id=cat_id,
-                            category_name=info["name"],
-                            items=info["items"],
-                        )
-                        for cat_id, info in cat_items.items()
-                    ],
-                    key=lambda c: sum(i.total_qty for i in c.items),
-                    reverse=True,
-                )
-
-        # ── Orders by hour ────────────────────────────────────────────────────
-        orders_by_hour = [
-            HourlyOrderCount(hour=h, order_count=c)
-            for h, c in sorted(hour_counts.items())
-        ]
-
-        # ── Inventory cost (manual warehouse intake/adjustments only) ─────────
-        inv_result = await self._db.execute(
+    async def _inventory_cost(self, date_from: date, date_to: date) -> Decimal:
+        """Manual warehouse intake and adjustments only, not stock held by orders."""
+        result = await self._db.execute(
             select(func.sum(StockEntry.total_cost)).where(
                 StockEntry.total_cost.isnot(None),
                 procurement_entry_filter(),
-                func.date(StockEntry.created_at) >= date_from,
-                func.date(StockEntry.created_at) <= date_to,
+                *within_days(StockEntry.created_at, date_from, date_to),
             )
         )
-        inventory_cost = Decimal(str(inv_result.scalar() or 0))
+        return Decimal(str(result.scalar() or 0))
 
-        intake_cost_ratio = (
-            float(inventory_cost) / float(total_revenue) * 100
-            if total_revenue > 0
-            else 0.0
+    async def _items_by_category(
+        self, items: dict[str, _ItemStats], items_by_qty: list[str]
+    ) -> list[TopItemsByCategory]:
+        ids = _parse_uuids(items)
+        if not ids:
+            return []
+        rows = await self._db.execute(
+            select(MenuItem.id, Category.id.label("category_id"), Category.name.label("category_name"))
+            .join(Category, MenuItem.category_id == Category.id)
+            .where(MenuItem.id.in_(ids))
         )
+        category_of = {str(row.id): (str(row.category_id), row.category_name) for row in rows}
 
-        # ── Daily revenue trend ───────────────────────────────────────────────
-        daily_revenue = [
-            DailyRevenue(date=d, revenue=v.quantize(Decimal("0.01")))
-            for d, v in sorted(daily_rev.items())
+        grouped: dict[str, TopItemsByCategory] = {}
+        for item_id in items_by_qty:
+            category_id, category_name = category_of.get(item_id, ("other", "Other"))
+            group = grouped.setdefault(
+                category_id,
+                TopItemsByCategory(category_id=category_id, category_name=category_name, items=[]),
+            )
+            group.items.append(items[item_id].to_top_item(item_id))
+        return sorted(grouped.values(), key=lambda g: sum(i.total_qty for i in g.items), reverse=True)
+
+    async def _top_tables(self, tables: dict[UUID, _TableAccumulator]) -> list[TableStats]:
+        best = sorted(tables, key=lambda table_id: tables[table_id].revenue, reverse=True)[:10]
+        if not best:
+            return []
+        rows = await self._db.execute(select(Table.id, Table.name).where(Table.id.in_(best)))
+        names = {row.id: row.name for row in rows}
+        return [
+            TableStats(
+                table_id=str(table_id),
+                table_name=names.get(table_id, str(table_id)),
+                revenue=tables[table_id].revenue.quantize(Q2),
+                order_count=tables[table_id].orders,
+                total_sessions=len(tables[table_id].session_minutes),
+                avg_session_minutes=_average(tables[table_id].session_minutes),
+            )
+            for table_id in best
         ]
 
-        # ── Revenue by day of week ────────────────────────────────────────────
-        revenue_by_dow = [
-            DowRevenue(dow=d, revenue=v.quantize(Decimal("0.01")))
-            for d, v in sorted(dow_rev.items())
-        ]
+    async def _staff_performance(
+        self, opened: Sequence[Row], paid: Sequence[Row], date_from: date, date_to: date
+    ) -> list[StaffPerformance]:
+        orders_taken: dict[UUID, int] = defaultdict(int)
+        for row in opened:
+            if row.created_by_id:
+                orders_taken[row.created_by_id] += row.orders
+        revenue: dict[UUID, Decimal] = defaultdict(Decimal)
+        for order in paid:
+            if order.created_by_id:
+                revenue[order.created_by_id] += order.paid_amount
 
-        # ── Top tables (with per-table session stats) ─────────────────────────
-        table_name_map: dict[str, str] = {}
-        if table_rev:
-            valid_tids = []
-            for tid in table_rev:
-                try:
-                    valid_tids.append(_uuid.UUID(tid))
-                except ValueError:
-                    pass
-            if valid_tids:
-                tbl_rows = await self._db.execute(
-                    select(TableModel.id, TableModel.name).where(TableModel.id.in_(valid_tids))
-                )
-                table_name_map = {str(r.id): r.name for r in tbl_rows}
-
-        for tid in table_rev:
-            table_rev[tid]["name"] = table_name_map.get(tid, tid)
-
-        # ── Avg table session duration (aggregate + per-table) ────────────────
-        session_durations: list[float] = []
-        table_sessions: dict[str, list[float]] = defaultdict(list)
-        tabled = [o for o in completed if o.table_id]
-        tabled_sorted = sorted(tabled, key=lambda o: (str(o.table_id), o.updated_at))
-
-        current_tid: str | None = None
-        session_orders: list[Order] = []
-        for order in tabled_sorted:
-            tid = str(order.table_id)
-            if (
-                current_tid != tid
-                or not session_orders
-                or (order.updated_at - session_orders[-1].updated_at).total_seconds() > 30
-            ):
-                if session_orders:
-                    start = min(o.created_at for o in session_orders)
-                    end = max(o.updated_at for o in session_orders)
-                    mins = (end - start).total_seconds() / 60
-                    if mins > 0:
-                        session_durations.append(mins)
-                        table_sessions[current_tid].append(mins)
-                current_tid = tid
-                session_orders = [order]
-            else:
-                session_orders.append(order)
-        # flush last group
-        if session_orders:
-            start = min(o.created_at for o in session_orders)
-            end = max(o.updated_at for o in session_orders)
-            mins = (end - start).total_seconds() / 60
-            if mins > 0:
-                session_durations.append(mins)
-                table_sessions[current_tid].append(mins)
-
-        avg_table_session_minutes = (
-            sum(session_durations) / len(session_durations) if session_durations else 0.0
-        )
-
-        top_tables = sorted(
-            [
-                TableStats(
-                    table_id=tid,
-                    table_name=data["name"],
-                    revenue=data["revenue"].quantize(Decimal("0.01")),
-                    order_count=data["count"],
-                    total_sessions=len(table_sessions.get(tid, [])),
-                    avg_session_minutes=round(
-                        sum(table_sessions[tid]) / len(table_sessions[tid]), 1
-                    ) if table_sessions.get(tid) else 0.0,
-                )
-                for tid, data in table_rev.items()
-            ],
-            key=lambda x: x.revenue,
-            reverse=True,
-        )[:10]
-
-        # ── Staff performance ─────────────────────────────────────────────────
-        we_result = await self._db.execute(
-            select(WorkEntry.user_id, func.sum(WorkEntry.hours_worked).label("total_hours"))
+        hours_rows = await self._db.execute(
+            select(WorkEntry.user_id, func.sum(WorkEntry.hours_worked).label("hours"))
             .where(
                 WorkEntry.status == WorkEntryStatus.APPROVED,
                 WorkEntry.work_date >= date_from,
@@ -308,61 +223,103 @@ class DashboardService:
             )
             .group_by(WorkEntry.user_id)
         )
-        staff_hours: dict[str, float] = {
-            str(r.user_id): float(r.total_hours) for r in we_result
-        }
+        hours = {row.user_id: float(row.hours) for row in hours_rows}
 
-        all_uid_strs = set(staff_orders_all.keys()) | set(staff_hours.keys())
-        user_map: dict[str, tuple[str, str]] = {}
-        if all_uid_strs:
-            valid_uids = []
-            for uid in all_uid_strs:
-                try:
-                    valid_uids.append(_uuid.UUID(uid))
-                except ValueError:
-                    pass
-            if valid_uids:
-                users_rows = await self._db.execute(
-                    select(UserModel.id, UserModel.full_name, UserModel.role)
-                    .where(UserModel.id.in_(valid_uids))
-                )
-                user_map = {str(r.id): (r.full_name, r.role) for r in users_rows}
-
-        staff_performance = sorted(
+        # `revenue` can include people whose order was opened before the range but paid inside it.
+        staff_ids = set(orders_taken) | set(hours) | set(revenue)
+        if not staff_ids:
+            return []
+        users = await self._db.execute(
+            select(User.id, User.full_name, User.role).where(User.id.in_(staff_ids))
+        )
+        return sorted(
             [
                 StaffPerformance(
-                    user_id=uid,
-                    full_name=user_map[uid][0],
-                    role=user_map[uid][1],
-                    hours_worked=round(staff_hours.get(uid, 0.0), 1),
-                    orders_taken=staff_orders_all.get(uid, 0),
-                    revenue_handled=(staff_revenue.get(uid, Decimal("0"))).quantize(Decimal("0.01")),
+                    user_id=str(user.id),
+                    full_name=user.full_name,
+                    role=user.role,
+                    hours_worked=round(hours.get(user.id, 0.0), 1),
+                    orders_taken=orders_taken.get(user.id, 0),
+                    revenue_handled=revenue.get(user.id, ZERO).quantize(Q2),
                 )
-                for uid in all_uid_strs
-                if uid in user_map
+                for user in users
             ],
-            key=lambda x: x.revenue_handled,
+            key=lambda row: row.revenue_handled,
             reverse=True,
         )
 
-        return DashboardSummary(
-            date_from=date_from,
-            date_to=date_to,
-            total_orders=total_orders,
-            completed_orders=len(completed),
-            cancelled_orders=len(cancelled),
-            total_revenue=total_revenue.quantize(Decimal("0.01")),
-            average_order_value=avg.quantize(Decimal("0.01")),
-            inventory_cost=inventory_cost.quantize(Decimal("0.01")),
-            cancellation_rate=round(cancellation_rate, 1),
-            food_cost_ratio=round(intake_cost_ratio, 1),
-            avg_items_per_order=round(avg_items_per_order, 1),
-            avg_table_session_minutes=round(avg_table_session_minutes, 1),
-            top_items=top_items,
-            top_items_by_category=top_items_by_category,
-            orders_by_hour=orders_by_hour,
-            daily_revenue=daily_revenue,
-            top_tables=top_tables,
-            revenue_by_dow=revenue_by_dow,
-            staff_performance=staff_performance,
+
+# ── Pure aggregation ──────────────────────────────────────────────────────────
+
+
+def _average(values: list[float]) -> float:
+    return round(sum(values) / len(values), 1) if values else 0.0
+
+
+def _parse_uuids(values) -> list[UUID]:
+    parsed = []
+    for value in values:
+        try:
+            parsed.append(UUID(value))
+        except ValueError:
+            continue
+    return parsed
+
+
+def _item_stats(orders: Sequence[Row]) -> dict[str, _ItemStats]:
+    """Quantity, revenue and cost per dish. Discounts are spread over an order's lines by value."""
+    stats: dict[str, _ItemStats] = defaultdict(_ItemStats)
+    for order in orders:
+        subtotal = order_subtotal_from_details(order.details)
+        for line in order.details:
+            item = stats[str(line.get("item_id", ""))]
+            qty = line.get("qty", 0)
+            item.name = line.get("name", "")
+            item.qty += qty
+            if subtotal > 0:
+                item.revenue += Decimal(str(line["subtotal"])) / subtotal * order.paid_amount
+            unit_cost = line.get("unit_cost")
+            if unit_cost is None:
+                item.cost_complete = False
+            else:
+                item.cost = (item.cost or ZERO) + Decimal(str(unit_cost)) * qty
+    return stats
+
+
+def _table_stats(orders: Sequence[Row]) -> dict[UUID, _TableAccumulator]:
+    """Revenue, order count and sitting lengths per table."""
+    by_table: dict[UUID, list[Row]] = defaultdict(list)
+    for order in orders:
+        if order.table_id:
+            by_table[order.table_id].append(order)
+
+    stats: dict[UUID, _TableAccumulator] = {}
+    for table_id, table_orders in by_table.items():
+        table_orders.sort(key=lambda o: o.paid_at)
+        stats[table_id] = _TableAccumulator(
+            revenue=sum((o.paid_amount for o in table_orders), start=ZERO),
+            orders=len(table_orders),
+            session_minutes=_session_minutes(table_orders),
         )
+    return stats
+
+
+def _session_minutes(orders: list[Row]) -> list[float]:
+    """Minutes from the first order to payment, for each sitting. `orders` sorted by paid_at."""
+    minutes: list[float] = []
+    opened: datetime | None = None
+    paid: datetime | None = None
+
+    def close_session() -> None:
+        if opened is not None and paid is not None and paid > opened:
+            minutes.append((paid - opened).total_seconds() / 60)
+
+    for order in orders:
+        if paid is None or (order.paid_at - paid).total_seconds() > SESSION_GAP_SECONDS:
+            close_session()
+            opened = order.created_at
+        else:
+            opened = min(opened, order.created_at)
+        paid = order.paid_at
+    close_session()
+    return minutes

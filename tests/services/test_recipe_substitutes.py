@@ -15,6 +15,7 @@ from app.modules.orders.schemas import OrderCreate, OrderItemSchema
 from app.modules.orders.service import OrderService
 from app.modules.recipes.availability import max_orderable_qty_by_menu_item, plan_order_lines_demand
 from app.modules.recipes.models import RecipeItem
+from app.modules.recipes.substitutes import load_recipe_lines_by_item
 from app.modules.tables.models import Table
 
 
@@ -68,9 +69,8 @@ async def test_max_orderable_or_group_sums_both_stocks(db_session):
 
 async def test_allocate_prefers_cheaper_stock_first(db_session):
     menu, cheap, dear = await _statue_recipe(db_session, stock_a_qty=2, stock_b_qty=10)
-    demand, shortages = await plan_order_lines_demand(
-        db_session, [(menu.id, 5, None)]
-    )
+    recipes = await load_recipe_lines_by_item(db_session, [menu.id])
+    demand, shortages = await plan_order_lines_demand(db_session, [(menu.id, 5, None)], recipes)
     assert not shortages
     assert demand[0][cheap.id] == pytest.approx(2.0)
     assert demand[0][dear.id] == pytest.approx(3.0)
@@ -172,3 +172,23 @@ async def test_order_deducts_cheap_then_dear(db_session):
     await db_session.refresh(dear)
     assert float(cheap.current_quantity) == pytest.approx(0.0)
     assert float(dear.current_quantity) == pytest.approx(7.0)
+
+
+async def test_required_ingredient_with_same_quantity_is_not_a_substitute(db_session):
+    """1 bread + (1 cheap OR 1 dear): the bread limits portions and is deducted."""
+    menu, cheap, dear = await _statue_recipe(db_session, stock_a_qty=5, stock_b_qty=5)
+    bread = StockItem(name=f"Bread-{uuid.uuid4().hex[:4]}", unit="cái")
+    db_session.add(bread)
+    await db_session.flush()
+    await InventoryService(db_session).add_entry(
+        bread.id, StockEntryCreate(quantity=3, unit_price=1000), created_by="t"
+    )
+    db_session.add(RecipeItem(menu_item_id=menu.id, stock_item_id=bread.id, quantity=Decimal("1")))
+    await db_session.flush()
+
+    assert (await max_orderable_qty_by_menu_item(db_session, [menu.id]))[menu.id] == 3
+    recipes = await load_recipe_lines_by_item(db_session, [menu.id])
+    demand, shortages = await plan_order_lines_demand(db_session, [(menu.id, 2, None)], recipes)
+    assert not shortages
+    assert demand[0][bread.id] == pytest.approx(2.0)
+    assert demand[0][cheap.id] == pytest.approx(2.0)

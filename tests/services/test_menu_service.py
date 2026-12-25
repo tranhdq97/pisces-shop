@@ -8,7 +8,6 @@ from app.core.exceptions import AppException
 from app.modules.menu.schemas import CategoryCreate, MenuItemCreate, MenuItemUpdate
 from app.modules.menu.service import MenuService
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

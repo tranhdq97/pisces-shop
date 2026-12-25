@@ -1,10 +1,12 @@
+import asyncio
 import secrets
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.enums import UserRole
 from app.core.exceptions import AppException
 from app.core.security import create_access_token, hash_password, verify_password
 from app.modules.auth.models import User
@@ -27,7 +29,7 @@ class AuthService:
         user = User(
             email=payload.email,
             full_name=payload.full_name,
-            hashed_password=hash_password(payload.password),
+            hashed_password=await asyncio.to_thread(hash_password, payload.password),
             role=payload.role,
             is_active=True,
             is_approved=False,
@@ -41,7 +43,9 @@ class AuthService:
         result = await self._db.execute(select(User).where(User.email == email))
         user = result.scalar_one_or_none()
 
-        if user is None or not verify_password(password, user.hashed_password):
+        if user is None or not await asyncio.to_thread(
+            verify_password, password, user.hashed_password
+        ):
             raise AppException(status_code=401, detail="Invalid email or password.", code="invalid_credentials")
         if not user.is_active:
             raise AppException(status_code=403, detail="Account is disabled.", code="account_disabled")
@@ -77,7 +81,7 @@ class AuthService:
         result = await self._db.execute(select(User).where(User.id == user_id))
         user = result.scalar_one_or_none()
         if user is None:
-            raise AppException(status_code=404, detail="User not found.")
+            raise AppException(status_code=404, detail="User not found.", code="user_not_found")
         user.is_approved = True
         user.is_active = True
         await self._db.flush()
@@ -88,7 +92,13 @@ class AuthService:
         result = await self._db.execute(select(User).where(User.id == user_id))
         user = result.scalar_one_or_none()
         if user is None:
-            raise AppException(status_code=404, detail="User not found.")
+            raise AppException(status_code=404, detail="User not found.", code="user_not_found")
+        if user.is_approved:
+            raise AppException(
+                status_code=409,
+                detail="This account is already approved. Deactivate it instead.",
+                code="user_already_approved",
+            )
         await self._db.delete(user)
         await self._db.flush()
 
@@ -133,17 +143,24 @@ class AuthService:
         await self._db.refresh(user)
         return user
 
-    async def generate_reset_token(self, user_id: uuid.UUID) -> str:
+    async def generate_reset_token(self, user_id: uuid.UUID, actor: User) -> str:
         result = await self._db.execute(select(User).where(User.id == user_id))
         user = result.scalar_one_or_none()
         if user is None:
             raise AppException(status_code=404, detail="User not found.", code="user_not_found")
 
+        if user.role == UserRole.SUPERADMIN and actor.role != UserRole.SUPERADMIN:
+            raise AppException(
+                status_code=403,
+                detail="Only a superadmin can reset a superadmin's password.",
+                code="cannot_reset_superadmin",
+            )
+
         # Unambiguous uppercase alphanumeric — excludes I, O, 0, 1
         alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         token = "".join(secrets.choice(alphabet) for _ in range(8))
-        user.reset_token_hash = hash_password(token)
-        user.reset_token_expires_at = datetime.now(timezone.utc) + timedelta(minutes=30)
+        user.reset_token_hash = await asyncio.to_thread(hash_password, token)
+        user.reset_token_expires_at = datetime.now(UTC) + timedelta(minutes=30)
         await self._db.flush()
         return token
 
@@ -161,12 +178,12 @@ class AuthService:
             raise invalid_exc
         if not user.reset_token_hash or not user.reset_token_expires_at:
             raise invalid_exc
-        if datetime.now(timezone.utc) > user.reset_token_expires_at:
+        if datetime.now(UTC) > user.reset_token_expires_at:
             raise invalid_exc
-        if not verify_password(token, user.reset_token_hash):
+        if not await asyncio.to_thread(verify_password, token, user.reset_token_hash):
             raise invalid_exc
 
-        user.hashed_password = hash_password(new_password)
+        user.hashed_password = await asyncio.to_thread(hash_password, new_password)
         user.reset_token_hash = None
         user.reset_token_expires_at = None
         await self._db.flush()

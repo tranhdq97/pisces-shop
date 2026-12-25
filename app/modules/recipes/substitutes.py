@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import uuid
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from sqlalchemy import select
@@ -56,19 +57,22 @@ def merge_misconfigured_or_substitutes(
     or_groups: dict[int, list[ParsedRecipeLine]],
 ) -> tuple[list[ParsedRecipeLine], dict[int, list[ParsedRecipeLine]]]:
     """
-    When a "main" line has no substitute_group but other lines are OR substitutes
-    (same per-portion qty), treat the main line as priority-0 in that OR group.
+    A group with a single option offers no choice: the "main" ingredient was saved without
+    its group number. Treat main lines of the same quantity as the preferred options.
+
+    Groups with two or more options are complete, so equal quantities there are a coincidence
+    (1 bread + (1 tea OR 1 coffee)) and the bread stays required.
     """
     if not or_groups or not and_lines:
         return and_lines, or_groups
 
     primary_group = min(or_groups.keys())
     opts = or_groups[primary_group]
-    if not opts:
+    if len(opts) != 1:
         return and_lines, or_groups
 
     ref_qty = opts[0].quantity
-    if ref_qty <= 1e-12 or not all(abs(o.quantity - ref_qty) <= 1e-9 for o in opts):
+    if ref_qty <= 1e-12:
         return and_lines, or_groups
 
     to_merge = [ln for ln in and_lines if abs(ln.quantity - ref_qty) <= 1e-9]
@@ -218,32 +222,34 @@ def simulate_line_demand(
 
 
 async def load_stock_balances(
-    db: AsyncSession, stock_ids: set[uuid.UUID]
+    db: AsyncSession, stock_ids: set[uuid.UUID], *, lock: bool = False
 ) -> dict[uuid.UUID, float]:
+    """On-hand quantities. `lock=True` holds the rows until commit so nobody else can take the stock."""
     if not stock_ids:
         return {}
-    result = await db.execute(select(StockItem).where(StockItem.id.in_(stock_ids)))
+    query = select(StockItem).where(StockItem.id.in_(stock_ids))
+    if lock:
+        # Fixed order so two concurrent orders cannot deadlock on shared ingredients.
+        query = (
+            query.order_by(StockItem.id).with_for_update().execution_options(populate_existing=True)
+        )
+    result = await db.execute(query)
     return {s.id: float(s.current_quantity) for s in result.scalars().all()}
 
 
-async def collect_stock_ids_for_menu_items(
-    db: AsyncSession, menu_item_ids: list[uuid.UUID]
-) -> set[uuid.UUID]:
-    if not menu_item_ids:
-        return set()
-    result = await db.execute(
-        select(RecipeItem.stock_item_id).where(RecipeItem.menu_item_id.in_(menu_item_ids))
-    )
-    return {row[0] for row in result.all()}
-
-
-async def load_recipe_lines_with_stock(
-    db: AsyncSession, menu_item_id: uuid.UUID
-) -> list[RecipeItem]:
+async def load_recipe_lines_by_item(
+    db: AsyncSession, menu_item_ids: Iterable[uuid.UUID]
+) -> dict[uuid.UUID, list[RecipeItem]]:
+    """Recipe lines (with stock item) for many menu items in one query. Every id gets an entry."""
+    by_item: dict[uuid.UUID, list[RecipeItem]] = {mid: [] for mid in menu_item_ids}
+    if not by_item:
+        return by_item
     result = await db.execute(
         select(RecipeItem)
         .options(selectinload(RecipeItem.stock_item))
-        .where(RecipeItem.menu_item_id == menu_item_id)
+        .where(RecipeItem.menu_item_id.in_(by_item))
         .order_by(RecipeItem.substitute_group.nullsfirst(), RecipeItem.priority, RecipeItem.created_at)
     )
-    return list(result.scalars().all())
+    for line in result.scalars().all():
+        by_item[line.menu_item_id].append(line)
+    return by_item
